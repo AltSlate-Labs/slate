@@ -3,7 +3,7 @@ import SlateCore
 import SwiftUI
 
 struct CodeReaderView: NSViewRepresentable {
-    let text: String
+    let payload: DocumentPayload
     let documentVersion: Int
     let fileURL: URL?
     let language: Language
@@ -67,9 +67,8 @@ struct CodeReaderView: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        let coord = context.coordinator
-        coord.update(
-            text: text,
+        context.coordinator.update(
+            payload: payload,
             documentVersion: documentVersion,
             fileURL: fileURL,
             language: language,
@@ -102,12 +101,9 @@ struct CodeReaderView: NSViewRepresentable {
         private var currentPalette: SlatePalette = .day
         private var currentFontSize: CGFloat = 13.5
 
-        private var utf16Units: [UInt16] = []
-        private var lineIndex = LineIndex(text: "")
-        private var chunkStates: [LexerState] = []
+        private var payload: DocumentPayload = .empty
         private var highlightedChunks: Set<Int> = []
         private let chunkSize = 200
-        private var indexTask: Task<Void, Never>?
         private var boundsObserver: NSObjectProtocol?
         private var frameObserver: NSObjectProtocol?
 
@@ -146,12 +142,10 @@ struct CodeReaderView: NSViewRepresentable {
             if let obs = frameObserver { NotificationCenter.default.removeObserver(obs) }
             boundsObserver = nil
             frameObserver = nil
-            indexTask?.cancel()
-            indexTask = nil
         }
 
         func update(
-            text: String,
+            payload: DocumentPayload,
             documentVersion: Int,
             fileURL: URL?,
             language: Language,
@@ -192,7 +186,7 @@ struct CodeReaderView: NSViewRepresentable {
                 lastPaletteMode = palette.mode
                 lastFontSize = fontSize
 
-                loadText(text, language: language, palette: palette, fontSize: fontSize)
+                loadPayload(payload, palette: palette, fontSize: fontSize)
 
                 if !fileChanged {
                     scrollView.contentView.scroll(to: savedOrigin)
@@ -201,12 +195,13 @@ struct CodeReaderView: NSViewRepresentable {
                     scrollView.contentView.scroll(to: .zero)
                     scrollView.reflectScrolledClipView(scrollView.contentView)
                 }
+                highlightVisibleChunks(forceTopChunk: fileChanged)
             } else if styleChanged {
                 lastPaletteMode = palette.mode
                 lastFontSize = fontSize
                 restyleBaseAttributes(palette: palette, fontSize: fontSize)
                 highlightedChunks.removeAll()
-                highlightVisibleChunks()
+                highlightVisibleChunks(forceTopChunk: false)
             }
 
             if findTrigger != lastFindTrigger {
@@ -250,54 +245,19 @@ struct CodeReaderView: NSViewRepresentable {
             ]
         }
 
-        private func loadText(_ text: String, language: Language, palette: SlatePalette, fontSize: CGFloat) {
+        private func loadPayload(_ newPayload: DocumentPayload, palette: SlatePalette, fontSize: CGFloat) {
             guard let textView, let storage = textView.textStorage else { return }
-            indexTask?.cancel()
+            self.payload = newPayload
             highlightedChunks.removeAll()
-            chunkStates = []
 
             let attrs = baseAttributes(palette: palette, fontSize: fontSize)
             storage.beginEditing()
-            storage.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+            storage.setAttributedString(NSAttributedString(string: newPayload.text, attributes: attrs))
             storage.endEditing()
 
-            let idx = LineIndex(text: text)
-            self.lineIndex = idx
-            self.gutter?.lineIndex = idx
-            self.gutter?.updateThickness(lineCount: idx.lineCount)
-            self.gutter?.needsDisplay = true
-
-            guard language != .plain && !text.isEmpty else {
-                utf16Units = []
-                return
-            }
-
-            let cSize = chunkSize
-            let expectedVersion = lastDocumentVersion
-            let expectedURL = lastFileURL
-
-            // Build UTF-16 buffer & chunk boundary lexer states off the main thread
-            indexTask = Task {
-                let computed: ([UInt16], [LexerState]) = await Task.detached(priority: .userInitiated) {
-                    let units = Array(text.utf16)
-                    let states = SyntaxHighlighter.computeChunkStates(
-                        utf16: units,
-                        lineIndex: idx,
-                        language: language,
-                        chunkSize: cSize
-                    )
-                    return (units, states)
-                }.value
-
-                guard !Task.isCancelled,
-                      self.lastDocumentVersion == expectedVersion,
-                      self.lastFileURL == expectedURL else {
-                    return
-                }
-                self.utf16Units = computed.0
-                self.chunkStates = computed.1
-                self.highlightVisibleChunks()
-            }
+            gutter?.lineIndex = newPayload.lineIndex
+            gutter?.updateThickness(lineCount: newPayload.lineIndex.lineCount)
+            gutter?.needsDisplay = true
         }
 
         private func restyleBaseAttributes(palette: SlatePalette, fontSize: CGFloat) {
@@ -308,8 +268,12 @@ struct CodeReaderView: NSViewRepresentable {
             storage.endEditing()
         }
 
-        /// Highlights only the 200-line chunks intersecting the visible viewport (+ generous scroll buffer).
-        private func highlightVisibleChunks() {
+        /// Highlights only the 200-line chunks intersecting the visible viewport (+ scroll buffer).
+        private func highlightVisibleChunks(forceTopChunk: Bool = false) {
+            let chunkStates = payload.chunkStates
+            let lineIndex = payload.lineIndex
+            let utf16Units = payload.utf16Units
+
             guard currentLanguage != .plain,
                   !chunkStates.isEmpty,
                   let scrollView,
@@ -321,17 +285,29 @@ struct CodeReaderView: NSViewRepresentable {
                 return
             }
 
-            let visibleRect = scrollView.contentView.documentVisibleRect
-            let paddedRect = visibleRect.insetBy(dx: 0, dy: -600)
-            let glyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: paddedRect, in: textContainer)
-            let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            let firstChunk: Int
+            let lastChunk: Int
 
-            let startLine = max(0, lineIndex.lineIndex(forUTF16Offset: charRange.location) - 40)
-            let endOffset = min(max(0, storage.length - 1), charRange.location + charRange.length)
-            let endLine = min(lineIndex.lineCount - 1, lineIndex.lineIndex(forUTF16Offset: endOffset) + 80)
+            if forceTopChunk {
+                firstChunk = 0
+                lastChunk = 0
+            } else {
+                let visibleRect = scrollView.contentView.documentVisibleRect
+                let paddedRect = visibleRect.insetBy(dx: 0, dy: -600)
+                let glyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: paddedRect, in: textContainer)
+                if glyphRange.length == 0 {
+                    firstChunk = 0
+                    lastChunk = 0
+                } else {
+                    let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                    let startLine = max(0, lineIndex.lineIndex(forUTF16Offset: charRange.location) - 40)
+                    let endOffset = min(max(0, storage.length - 1), charRange.location + charRange.length)
+                    let endLine = min(lineIndex.lineCount - 1, lineIndex.lineIndex(forUTF16Offset: endOffset) + 80)
+                    firstChunk = startLine / chunkSize
+                    lastChunk = min(chunkStates.count - 1, endLine / chunkSize)
+                }
+            }
 
-            let firstChunk = startLine / chunkSize
-            let lastChunk = min(chunkStates.count - 1, endLine / chunkSize)
             guard firstChunk <= lastChunk else { return }
 
             var chunksToHighlight: [Int] = []
@@ -397,13 +373,13 @@ private final class LineNumberGutterView: NSRulerView {
         palette.canvas.nsColor.setFill()
         rect.fill()
 
-        // Subtle vertical divider
         palette.subtleBorder.nsColor.setFill()
         NSRect(x: bounds.maxX - 1, y: rect.minY, width: 1, height: rect.height).fill()
 
         guard let textView = clientView as? NSTextView,
               let layoutManager = textView.layoutManager,
-              let textContainer = textView.textContainer else {
+              let textContainer = textView.textContainer,
+              let storage = textView.textStorage else {
             return
         }
 
@@ -423,7 +399,7 @@ private final class LineNumberGutterView: NSRulerView {
             .paragraphStyle: para
         ]
 
-        let textLen = (textView.string as NSString).length
+        let textLen = storage.length
         let insetY = textView.textContainerInset.height
 
         for line in startLine...min(endLine, max(0, lineIndex.lineCount - 1)) {

@@ -19,6 +19,23 @@ enum DiffLayout: String, CaseIterable {
     case split = "Split"
 }
 
+/// Reference-type holder so SwiftUI never performs O(N) String equality diffs on large files.
+final class DocumentPayload: @unchecked Sendable {
+    let text: String
+    let lineIndex: LineIndex
+    let utf16Units: [UInt16]
+    let chunkStates: [LexerState]
+
+    init(text: String, lineIndex: LineIndex, utf16Units: [UInt16], chunkStates: [LexerState]) {
+        self.text = text
+        self.lineIndex = lineIndex
+        self.utf16Units = utf16Units
+        self.chunkStates = chunkStates
+    }
+
+    static let empty = DocumentPayload(text: "", lineIndex: LineIndex(text: ""), utf16Units: [], chunkStates: [])
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -40,11 +57,18 @@ final class AppState {
     var workspaceRoot: URL?
     var sidebarVisible: Bool = true
     var sidebarTab: SidebarTab = .files
-    var expandedFolders: Set<URL> = []
-    var folderChildren: [URL: [FileNode]] = [:]
 
+    // Virtualized sidebar backing data (avoid SwiftUI diffing large dictionaries/arrays)
+    @ObservationIgnored var expandedFolders: Set<URL> = []
+    @ObservationIgnored var loadingFolders: Set<URL> = []
+    @ObservationIgnored var folderChildren: [URL: [FileNode]] = [:]
+    @ObservationIgnored var flatTreeRows: [FlatTreeRow] = []
+    var treeVersion: Int = 0
+    var isWorkspaceLoading: Bool = false
+
+    // Document state (heavy text payload kept out of @Observable diffing)
     var currentFile: FileInfo?
-    var documentText: String = ""
+    @ObservationIgnored var documentPayload: DocumentPayload = .empty
     var documentVersion: Int = 0
     var lineCount: Int = 0
     var isBinaryFile: Bool = false
@@ -61,22 +85,27 @@ final class AppState {
     }
 
     var gitRepo: GitRepoInfo?
-    var gitChanges: [GitFileChange] = []
-    var gitStatusByPath: [String: GitChangeStatus] = [:]
+    var gitChangesCount: Int = 0
+    @ObservationIgnored var gitChanges: [GitFileChange] = []
+    @ObservationIgnored var gitStatusByPath: [String: GitChangeStatus] = [:]
+    var gitVersion: Int = 0
     var currentDiff: GitDiffOutput?
     var isDiffLoading: Bool = false
 
     var isQuickOpenPresented: Bool = false
-    var quickOpenItems: [QuickOpenItem] = []
+    var isQuickOpenIndexing: Bool = false
+    @ObservationIgnored var quickOpenItems: [QuickOpenItem] = []
+    @ObservationIgnored private var quickOpenIndexedRoot: URL?
+    var quickOpenVersion: Int = 0
     var recentURLs: [URL] = []
 
-    /// Incremented to trigger find bar (`Cmd+F`) in the active code view.
     var findTrigger: Int = 0
-    /// Incremented to jump next/previous hunk (`+1` or `-1`) in the diff view.
     var hunkJumpDelta: Int = 0
     var hunkJumpTrigger: Int = 0
 
     private let fileWatcher = FileWatcher()
+    private var workspaceTask: Task<Void, Never>?
+    private var folderTasks: [URL: Task<Void, Never>] = [:]
     private var fileLoadTask: Task<Void, Never>?
     private var diffTask: Task<Void, Never>?
     private var indexTask: Task<Void, Never>?
@@ -103,6 +132,7 @@ final class AppState {
     }
 
     var currentFileHasGitChanges: Bool {
+        _ = gitVersion
         guard let file = currentFile else { return false }
         return gitStatusByPath[file.url.standardizedFileURL.path] != nil
     }
@@ -163,6 +193,14 @@ final class AppState {
         }
     }
 
+    func toggleQuickOpen() {
+        guard workspaceRoot != nil else { return }
+        isQuickOpenPresented.toggle()
+        if isQuickOpenPresented {
+            ensureQuickOpenIndex()
+        }
+    }
+
     func triggerFind() {
         if viewMode != .source {
             setViewMode(.source)
@@ -198,7 +236,7 @@ final class AppState {
         recordRecent(url)
 
         if isDir.boolValue {
-            openWorkspace(url)
+            openWorkspace(url, selectInitialFile: true)
         } else {
             let parent = url.deletingLastPathComponent()
             if workspaceRoot == nil || !url.path.hasPrefix((workspaceRoot?.path ?? "") + "/") {
@@ -210,41 +248,78 @@ final class AppState {
 
     func openWorkspace(_ root: URL, selectInitialFile: Bool = true) {
         let stdRoot = root.standardizedFileURL
+        workspaceTask?.cancel()
+        for (_, t) in folderTasks { t.cancel() }
+        folderTasks.removeAll()
+        indexTask?.cancel()
+
         workspaceRoot = stdRoot
         expandedFolders = [stdRoot]
+        loadingFolders = []
         folderChildren = [:]
+        flatTreeRows = []
         quickOpenItems = []
-        loadChildren(of: stdRoot)
-        refreshGit(for: stdRoot)
-        rebuildQuickOpenIndex(in: stdRoot)
+        quickOpenIndexedRoot = nil
+        isQuickOpenIndexing = false
+        isWorkspaceLoading = true
+        treeVersion += 1
 
         if selectInitialFile {
-            let children = folderChildren[stdRoot] ?? []
-            if let readme = children.first(where: { !$0.isDirectory && $0.name.lowercased().hasPrefix("readme") }) {
-                selectFile(readme.url)
-            } else if let firstFile = children.first(where: { !$0.isDirectory }) {
-                selectFile(firstFile.url)
-            } else {
-                currentFile = nil
-                documentText = ""
-                currentDiff = nil
+            currentFile = nil
+            documentPayload = .empty
+            documentVersion += 1
+            currentDiff = nil
+        }
+
+        refreshGit(for: stdRoot)
+
+        // Load top-level directory completely off the main thread via POSIX readdir
+        workspaceTask = Task {
+            let children = await FileTreeScanner.childrenAsync(of: stdRoot)
+            guard !Task.isCancelled, self.workspaceRoot == stdRoot else { return }
+            self.folderChildren[stdRoot] = children
+            self.isWorkspaceLoading = false
+            self.rebuildFlatTree()
+
+            if selectInitialFile && self.currentFile == nil {
+                if let readme = children.first(where: { !$0.isDirectory && $0.name.lowercased().hasPrefix("readme") }) {
+                    self.selectFile(readme.url)
+                } else if let firstFile = children.first(where: { !$0.isDirectory }) {
+                    self.selectFile(firstFile.url)
+                }
             }
         }
-    }
-
-    func loadChildren(of dir: URL) {
-        let std = dir.standardizedFileURL
-        folderChildren[std] = FileTreeScanner.children(of: std)
     }
 
     func toggleFolder(_ dir: URL) {
         let std = dir.standardizedFileURL
         if expandedFolders.contains(std) {
             expandedFolders.remove(std)
-        } else {
-            expandedFolders.insert(std)
-            if folderChildren[std] == nil {
-                loadChildren(of: std)
+            folderTasks[std]?.cancel()
+            folderTasks.removeValue(forKey: std)
+            loadingFolders.remove(std)
+            rebuildFlatTree()
+            return
+        }
+
+        expandedFolders.insert(std)
+        if folderChildren[std] != nil {
+            rebuildFlatTree()
+            return
+        }
+
+        loadingFolders.insert(std)
+        rebuildFlatTree()
+
+        folderTasks[std]?.cancel()
+        folderTasks[std] = Task {
+            let children = await FileTreeScanner.childrenAsync(of: std)
+            guard !Task.isCancelled else { return }
+            self.folderTasks.removeValue(forKey: std)
+            self.loadingFolders.remove(std)
+            self.folderChildren[std] = children
+            if self.expandedFolders.contains(std) {
+                self.rebuildFlatTree()
             }
         }
     }
@@ -271,7 +346,16 @@ final class AppState {
 
         loadCurrentFileContent(preserveScroll: false)
 
-        if gitRepo == nil {
+        // If the opened file is in a nested repo (e.g. opened ~/Workspace and clicked inside a project), resolve its git repo!
+        let needsRepoRefresh: Bool
+        if let repo = gitRepo {
+            let repoPath = repo.rootURL.standardizedFileURL.path
+            needsRepoRefresh = !std.path.hasPrefix(repoPath + "/")
+        } else {
+            needsRepoRefresh = true
+        }
+
+        if needsRepoRefresh {
             refreshGit(for: std)
         } else if viewMode == .diff {
             reloadDiff()
@@ -286,11 +370,20 @@ final class AppState {
 
     func refreshAll() {
         if let root = workspaceRoot {
-            for dir in expandedFolders {
-                loadChildren(of: dir)
+            let expandedSnapshot = Array(expandedFolders)
+            Task {
+                for dir in expandedSnapshot {
+                    let children = await FileTreeScanner.childrenAsync(of: dir)
+                    guard !Task.isCancelled, self.workspaceRoot == root else { return }
+                    self.folderChildren[dir] = children
+                }
+                self.rebuildFlatTree()
             }
-            refreshGit(for: root)
-            rebuildQuickOpenIndex(in: root)
+            quickOpenIndexedRoot = nil
+            if isQuickOpenPresented {
+                ensureQuickOpenIndex()
+            }
+            refreshGit(for: currentFile?.url ?? root)
         }
         if currentFile != nil {
             loadCurrentFileContent(preserveScroll: true)
@@ -307,12 +400,9 @@ final class AppState {
 
     func reloadDiff() {
         diffTask?.cancel()
-        guard let file = currentFile else {
+        guard let file = currentFile, let repo = gitRepo else {
             currentDiff = nil
-            return
-        }
-        guard let repo = gitRepo else {
-            currentDiff = nil
+            isDiffLoading = false
             return
         }
         let scope = diffScope
@@ -325,12 +415,43 @@ final class AppState {
         }
     }
 
-    // MARK: - Private Loaders
+    func ensureQuickOpenIndex() {
+        guard let root = workspaceRoot else { return }
+        if quickOpenIndexedRoot == root && !quickOpenItems.isEmpty { return }
+        indexTask?.cancel()
+        isQuickOpenIndexing = true
+        let repoRoot = gitRepo?.rootURL
+        indexTask = Task {
+            let items = await FileTreeScanner.indexFiles(in: root, gitRepoRoot: repoRoot)
+            guard !Task.isCancelled, self.workspaceRoot == root else { return }
+            self.quickOpenItems = items
+            self.quickOpenIndexedRoot = root
+            self.isQuickOpenIndexing = false
+            self.quickOpenVersion += 1
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func rebuildFlatTree() {
+        guard let root = workspaceRoot else {
+            flatTreeRows = []
+            treeVersion += 1
+            return
+        }
+        flatTreeRows = FileTreeScanner.flatten(
+            root: root,
+            childrenByDir: folderChildren,
+            expanded: expandedFolders,
+            loading: loadingFolders
+        )
+        treeVersion += 1
+    }
 
     private func handleWatchedFileChanged() {
         loadCurrentFileContent(preserveScroll: true)
-        if let root = workspaceRoot {
-            refreshGit(for: root)
+        if let repo = gitRepo {
+            refreshGit(for: repo.rootURL)
         }
         if viewMode == .diff {
             reloadDiff()
@@ -341,34 +462,39 @@ final class AppState {
         fileLoadTask?.cancel()
         guard let file = currentFile else { return }
         let url = file.url
+        let lang = file.language
 
         fileLoadTask = Task {
-            let result: (text: String, lines: Int, isBinary: Bool, error: String?) = await Task.detached(priority: .userInitiated) {
+            let result: (payload: DocumentPayload, isBinary: Bool, error: String?) = await Task.detached(priority: .userInitiated) {
                 do {
                     let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
                     let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                     if size > 15_000_000 {
-                        return ("", 0, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 15 MB reader limit.")
+                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 15 MB reader limit.")
                     }
                     let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                     if FileInfo.isProbablyBinary(data) {
-                        return ("", 0, true, nil)
+                        return (.empty, true, nil)
                     }
                     let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-                    var lines = 1
-                    for byte in text.utf8 where byte == 10 { lines += 1 }
-                    return (text, lines, false, nil)
+                    let lineIndex = LineIndex(text: text)
+                    let utf16 = (lang != .plain && !text.isEmpty) ? Array(text.utf16) : []
+                    let states = (lang != .plain && !utf16.isEmpty)
+                        ? SyntaxHighlighter.computeChunkStates(utf16: utf16, lineIndex: lineIndex, language: lang, chunkSize: 200)
+                        : []
+                    let payload = DocumentPayload(text: text, lineIndex: lineIndex, utf16Units: utf16, chunkStates: states)
+                    return (payload, false, nil)
                 } catch {
-                    return ("", 0, false, error.localizedDescription)
+                    return (.empty, false, error.localizedDescription)
                 }
             }.value
 
             guard !Task.isCancelled else { return }
             self.isBinaryFile = result.isBinary
             self.loadError = result.error
-            if self.documentText != result.text || !preserveScroll {
-                self.documentText = result.text
-                self.lineCount = result.lines
+            if !preserveScroll || self.documentPayload.text != result.payload.text {
+                self.documentPayload = result.payload
+                self.lineCount = result.payload.lineIndex.lineCount
                 self.documentVersion += 1
             }
         }
@@ -384,28 +510,24 @@ final class AppState {
                 let changes = await GitService.changedFiles(in: repo.rootURL)
                 guard !Task.isCancelled else { return }
                 self.gitChanges = changes
+                self.gitChangesCount = changes.count
                 var map: [String: GitChangeStatus] = [:]
+                map.reserveCapacity(changes.count)
                 for c in changes {
                     map[c.url.standardizedFileURL.path] = c.status
                 }
                 self.gitStatusByPath = map
+                self.gitVersion += 1
                 if self.viewMode == .diff {
                     self.reloadDiff()
                 }
             } else {
                 self.gitChanges = []
+                self.gitChangesCount = 0
                 self.gitStatusByPath = [:]
+                self.gitVersion += 1
                 self.currentDiff = nil
             }
-        }
-    }
-
-    private func rebuildQuickOpenIndex(in root: URL) {
-        indexTask?.cancel()
-        indexTask = Task {
-            let items = await FileTreeScanner.indexFiles(in: root)
-            guard !Task.isCancelled else { return }
-            self.quickOpenItems = items
         }
     }
 

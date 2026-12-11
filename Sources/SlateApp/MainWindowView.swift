@@ -258,7 +258,7 @@ struct MainWindowView: View {
                 PreviewView(
                     file: file,
                     workspaceRoot: state.workspaceRoot,
-                    markdownText: state.documentText,
+                    payload: state.documentPayload,
                     documentVersion: state.documentVersion,
                     appearance: state.appearance,
                     fontSize: state.fontSize,
@@ -269,7 +269,7 @@ struct MainWindowView: View {
                 .background(p.canvas.color)
             } else {
                 CodeReaderView(
-                    text: state.documentText,
+                    payload: state.documentPayload,
                     documentVersion: state.documentVersion,
                     fileURL: file.url,
                     language: file.language,

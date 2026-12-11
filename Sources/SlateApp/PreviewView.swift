@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 struct PreviewView: NSViewRepresentable {
     let file: FileInfo
     let workspaceRoot: URL?
-    let markdownText: String
+    let payload: DocumentPayload
     let documentVersion: Int
     let appearance: AppearanceMode
     let fontSize: CGFloat
@@ -34,7 +34,7 @@ struct PreviewView: NSViewRepresentable {
             webView: webView,
             file: file,
             workspaceRoot: workspaceRoot,
-            markdownText: markdownText,
+            markdownText: payload.text,
             documentVersion: documentVersion,
             appearance: appearance,
             fontSize: fontSize

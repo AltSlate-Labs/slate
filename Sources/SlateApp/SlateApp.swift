@@ -26,9 +26,7 @@ struct SlateApp: App {
                 .keyboardShortcut("o", modifiers: .command)
 
                 Button("Quick Open…") {
-                    if state.workspaceRoot != nil {
-                        state.isQuickOpenPresented.toggle()
-                    }
+                    state.toggleQuickOpen()
                 }
                 .keyboardShortcut("p", modifiers: .command)
                 .disabled(state.workspaceRoot == nil)

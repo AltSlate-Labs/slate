@@ -179,4 +179,26 @@ struct SlateCoreTests {
         #expect(diff.document.additions == 2)
         #expect(diff.document.deletions == 1)
     }
+
+    @Test("FileTreeScanner handles large directories quickly via POSIX readdir")
+    func largeDirectoryScanPerformance() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("slate-largedir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        for i in 0..<2000 {
+            let f = tmpDir.appendingPathComponent("file_\(i).swift")
+            FileManager.default.createFile(atPath: f.path, contents: nil)
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let nodes = FileTreeScanner.children(of: tmpDir)
+        let flat = FileTreeScanner.flatten(root: tmpDir, childrenByDir: [tmpDir: nodes], expanded: [tmpDir], loading: [])
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+
+        #expect(nodes.count == 2000)
+        #expect(flat.count == 2000)
+        #expect(elapsed < 0.5)
+    }
 }

@@ -81,46 +81,74 @@ public enum GitService {
         guard !rootPath.isEmpty else { return nil }
         let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
 
-        let branchRes = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: rootURL)
-        let rawBranch = branchRes?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let branch = rawBranch.isEmpty ? "HEAD" : rawBranch
+        async let branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: rootURL)
+        async let shaRes = runGit(["rev-parse", "--short", "HEAD"], in: rootURL)
 
-        let shaRes = await runGit(["rev-parse", "--short", "HEAD"], in: rootURL)
-        let sha = (shaRes?.exitCode == 0) ? shaRes?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let rawBranch = (await branchRes)?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let branch = rawBranch.isEmpty ? "HEAD" : rawBranch
+        let shaOut = await shaRes
+        let sha = (shaOut?.exitCode == 0) ? shaOut?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
 
         return GitRepoInfo(rootURL: rootURL, branch: branch, shortSHA: sha)
     }
 
-    public static func changedFiles(in repoRoot: URL) async -> [GitFileChange] {
-        async let statusTask = runGit(["status", "--porcelain=v1", "-uall", "-z"], in: repoRoot)
-        async let headStatsTask = runGit(["diff", "--numstat", "HEAD"], in: repoRoot)
-        async let cachedStatsTask = runGit(["diff", "--cached", "--numstat"], in: repoRoot)
+    /// Lists repo files respecting `.gitignore` — fast even on large monorepos.
+    public static func listFiles(in directory: URL, maxFiles: Int = 12_000) async -> [QuickOpenItem]? {
+        guard let out = await runGit(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], in: directory),
+              out.exitCode == 0 else {
+            return nil
+        }
+        let base = directory.standardizedFileURL
+        let basePath = base.path == "/" ? "/" : base.path + "/"
+        var items: [QuickOpenItem] = []
+        items.reserveCapacity(min(maxFiles, 2048))
 
-        let statusOut = await statusTask
-        guard let statusOut, statusOut.exitCode == 0 else { return [] }
+        for relSub in out.stdout.split(separator: "\0", omittingEmptySubsequences: true) {
+            let rel = String(relSub)
+            if rel.isEmpty { continue }
+            let url = URL(fileURLWithPath: basePath + rel)
+            items.append(QuickOpenItem(url: url, relativePath: rel))
+            if items.count >= maxFiles { break }
+        }
+        return items
+    }
 
-        var stats: [String: (Int, Int)] = [:]
-        if let hs = await headStatsTask, hs.exitCode == 0 {
-            parseNumstat(hs.stdout, into: &stats)
-        } else if let cs = await cachedStatsTask, cs.exitCode == 0 {
-            parseNumstat(cs.stdout, into: &stats)
+    public static func changedFiles(in repoRoot: URL, maxChanges: Int = 1500) async -> [GitFileChange] {
+        // Use -unormal (not -uall) and --no-renames so large repos with huge untracked folders stay instant.
+        guard let statusOut = await runGit(["status", "--porcelain=v1", "-unormal", "--no-renames", "-z"], in: repoRoot),
+              statusOut.exitCode == 0 else {
+            return []
         }
 
         let entries = statusOut.stdout.split(separator: "\0", omittingEmptySubsequences: true)
+        guard !entries.isEmpty else { return [] }
+
+        var stats: [String: (Int, Int)] = [:]
+        // Only compute numstat when change count is reasonable
+        if entries.count <= 400 {
+            if let hs = await runGit(["diff", "--numstat", "--no-renames", "HEAD"], in: repoRoot), hs.exitCode == 0 {
+                parseNumstat(hs.stdout, into: &stats)
+            } else if let cs = await runGit(["diff", "--cached", "--numstat", "--no-renames"], in: repoRoot), cs.exitCode == 0 {
+                parseNumstat(cs.stdout, into: &stats)
+            }
+        }
+
+        let rootPath = repoRoot.standardizedFileURL.path
+        let basePrefix = rootPath == "/" ? "/" : rootPath + "/"
         var changes: [GitFileChange] = []
-        var idx = 0
-        while idx < entries.count {
-            let raw = String(entries[idx])
-            idx += 1
+        changes.reserveCapacity(min(entries.count, maxChanges))
+
+        for rawSub in entries {
+            if changes.count >= maxChanges { break }
+            let raw = String(rawSub)
             guard raw.count >= 4 else { continue }
             let x = raw[raw.startIndex]
             let y = raw[raw.index(after: raw.startIndex)]
             let pathStart = raw.index(raw.startIndex, offsetBy: 3)
-            let relPath = String(raw[pathStart...])
-
-            // For renames/copies in -z format, the next NUL-delimited token is the old path.
-            if x == "R" || x == "C" || y == "R" || y == "C" {
-                idx += 1
+            var relPath = String(raw[pathStart...])
+            if relPath.hasSuffix("/") {
+                // Untracked directory summary from -unormal; keep clean display path
+                relPath.removeLast()
             }
 
             let status: GitChangeStatus
@@ -140,7 +168,7 @@ public enum GitService {
 
             let staged = (x != " " && x != "?")
             let unstaged = (y != " " && y != "?") || status == .untracked
-            let fileURL = repoRoot.appendingPathComponent(relPath).standardizedFileURL
+            let fileURL = URL(fileURLWithPath: basePrefix + relPath)
             let (adds, dels) = stats[relPath] ?? (0, 0)
 
             changes.append(GitFileChange(
@@ -154,7 +182,7 @@ public enum GitService {
             ))
         }
 
-        return changes.sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+        return changes.sorted { $0.relativePath.caseInsensitiveCompare($1.relativePath) == .orderedAscending }
     }
 
     public static func diff(for fileURL: URL, repoRoot: URL, scope: DiffScope) async -> GitDiffOutput {
@@ -162,7 +190,6 @@ public enum GitService {
 
         switch scope {
         case .workingTree:
-            // Check if untracked first
             if let st = await runGit(["status", "--porcelain=v1", "--", rel], in: repoRoot),
                st.stdout.hasPrefix("?? ") {
                 if let data = try? Data(contentsOf: fileURL), !FileInfo.isProbablyBinary(data),
@@ -174,7 +201,6 @@ public enum GitService {
                     )
                 }
             }
-            // Prefer HEAD vs working tree; fall back to unstaged diff if initial repo has no HEAD commit
             let headRes = await runGit(["diff", "--no-ext-diff", "--no-color", "-U3", "HEAD", "--", rel], in: repoRoot)
             if let headRes, headRes.exitCode == 0 {
                 let doc = DiffParser.parse(unifiedDiff: headRes.stdout)
@@ -202,7 +228,7 @@ public enum GitService {
         }
     }
 
-    // MARK: - Subprocess Execution
+    // MARK: - Subprocess Execution (Cancellation-safe)
 
     private struct GitCommandResult: Sendable {
         let exitCode: Int32
@@ -210,18 +236,46 @@ public enum GitService {
         let stderr: String
     }
 
-    private static func runGit(_ arguments: [String], in directory: URL) async -> GitCommandResult? {
-        await Task.detached(priority: .userInitiated) {
-            runGitSync(arguments, in: directory)
-        }.value
+    private final class ProcessHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func set(_ p: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            process = p
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let p = process
+            lock.unlock()
+            if let p, p.isRunning {
+                p.terminate()
+            }
+        }
     }
 
-    private static func runGitSync(_ arguments: [String], in directory: URL) -> GitCommandResult? {
+    private static func runGit(_ arguments: [String], in directory: URL) async -> GitCommandResult? {
+        let holder = ProcessHolder()
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                runGitSync(arguments, in: directory, holder: holder)
+            }.value
+        } onCancel: {
+            holder.cancel()
+        }
+    }
+
+    private static func runGitSync(_ arguments: [String], in directory: URL, holder: ProcessHolder) -> GitCommandResult? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = arguments
         process.currentDirectoryURL = directory
-        // Prevent git from blocking on prompts or loading slow optional hooks
         var env = ProcessInfo.processInfo.environment
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
@@ -231,6 +285,8 @@ public enum GitService {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
+
+        guard holder.set(process) else { return nil }
 
         do {
             try process.run()

@@ -8,7 +8,8 @@ struct QuickOpenView: View {
     @FocusState private var fieldFocused: Bool
 
     private var filtered: [QuickOpenItem] {
-        FuzzyMatcher.filter(state.quickOpenItems, query: query, limit: 40)
+        _ = state.quickOpenVersion
+        return FuzzyMatcher.filter(state.quickOpenItems, query: query, limit: 40)
     }
 
     var body: some View {
@@ -51,7 +52,16 @@ struct QuickOpenView: View {
 
                 Rectangle().fill(p.border.color).frame(height: 0.75)
 
-                if filtered.isEmpty {
+                if state.isQuickOpenIndexing && filtered.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Indexing files…")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(p.inkMuted.color)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                } else if filtered.isEmpty {
                     Text(state.workspaceRoot == nil ? "Open a folder first (⌘O)" : "No matching files")
                         .font(.system(size: 12.5))
                         .foregroundStyle(p.inkMuted.color)
