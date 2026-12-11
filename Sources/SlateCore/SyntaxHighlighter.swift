@@ -1,0 +1,1024 @@
+import Foundation
+
+public enum TokenKind: String, Sendable, Equatable {
+    case plain
+    case keyword
+    case type
+    case string
+    case number
+    case comment
+    case function
+    case property
+    case tag
+    case attribute
+    case heading
+    case punctuation
+    case diffAdded
+    case diffRemoved
+    case diffHunk
+
+    public var cssClass: String {
+        switch self {
+        case .plain: return ""
+        case .keyword: return "tok-kw"
+        case .type: return "tok-ty"
+        case .string: return "tok-str"
+        case .number: return "tok-num"
+        case .comment: return "tok-cmt"
+        case .function: return "tok-fn"
+        case .property: return "tok-prop"
+        case .tag: return "tok-tag"
+        case .attribute: return "tok-attr"
+        case .heading: return "tok-hd"
+        case .punctuation: return "tok-punc"
+        case .diffAdded: return "tok-add"
+        case .diffRemoved: return "tok-del"
+        case .diffHunk: return "tok-hunk"
+        }
+    }
+}
+
+public struct SyntaxToken: Sendable, Equatable {
+    /// UTF-16 offset & length relative to the start of the tokenized text/line.
+    public let location: Int
+    public let length: Int
+    public let kind: TokenKind
+
+    public init(location: Int, length: Int, kind: TokenKind) {
+        self.location = location
+        self.length = length
+        self.kind = kind
+    }
+
+    public var nsRange: NSRange {
+        NSRange(location: location, length: length)
+    }
+}
+
+public enum LexerState: Sendable, Equatable {
+    case normal
+    case blockComment(depth: Int)
+    case htmlComment
+    case tripleQuote(UInt16)
+    case templateString
+    case markdownCodeFence(marker: UInt16, count: Int, language: Language, inner: BoxedLexerState)
+}
+
+/// Indirect wrapper so `LexerState` can nest an inner code-fence lexer state.
+public final class BoxedLexerState: @unchecked Sendable, Equatable {
+    public let state: LexerState
+    public init(_ state: LexerState) { self.state = state }
+    public static func == (lhs: BoxedLexerState, rhs: BoxedLexerState) -> Bool {
+        lhs.state == rhs.state
+    }
+}
+
+/// Fast O(N) line-start index in UTF-16 code units for instant line lookup and viewport slicing.
+public struct LineIndex: Sendable {
+    public let lineStarts: [Int]
+    public let utf16Length: Int
+
+    public init(text: String) {
+        var starts: [Int] = [0]
+        starts.reserveCapacity(max(64, text.utf8.count / 40))
+        var offset = 0
+        for unit in text.utf16 {
+            offset += 1
+            if unit == 10 { // '\n'
+                starts.append(offset)
+            }
+        }
+        self.lineStarts = starts
+        self.utf16Length = offset
+    }
+
+    public var lineCount: Int { lineStarts.count }
+
+    /// Returns 0-based line index for a UTF-16 character offset.
+    public func lineIndex(forUTF16Offset target: Int) -> Int {
+        var lo = 0
+        var hi = lineStarts.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            if lineStarts[mid] <= target {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return lo
+    }
+
+    /// UTF-16 range of a 0-based line (excluding trailing `\n`).
+    public func utf16Range(forLine line: Int) -> NSRange {
+        guard line >= 0 && line < lineStarts.count else { return NSRange(location: 0, length: 0) }
+        let start = lineStarts[line]
+        let nextStart = (line + 1 < lineStarts.count) ? lineStarts[line + 1] : utf16Length
+        var len = nextStart - start
+        if line + 1 < lineStarts.count && len > 0 {
+            len -= 1 // exclude '\n'
+        }
+        return NSRange(location: start, length: max(0, len))
+    }
+}
+
+/// Fast, zero-dependency, single-pass UTF-16 syntax highlighter.
+public enum SyntaxHighlighter {
+    private static let maxTokenizedLineUnits = 8192
+
+    public static func tokenizeDocument(_ text: String, language: Language) -> [SyntaxToken] {
+        guard language != .plain else { return [] }
+        var state: LexerState = .normal
+        var allTokens: [SyntaxToken] = []
+        let units = Array(text.utf16)
+        let total = units.count
+        var lineStart = 0
+
+        while lineStart <= total {
+            var lineEnd = lineStart
+            while lineEnd < total && units[lineEnd] != 10 {
+                lineEnd += 1
+            }
+            if lineEnd > lineStart {
+                let slice = Array(units[lineStart..<min(lineEnd, lineStart + maxTokenizedLineUnits)])
+                let lineTokens = tokenizeUTF16Line(slice, language: language, state: &state)
+                for tok in lineTokens {
+                    allTokens.append(SyntaxToken(location: lineStart + tok.location, length: tok.length, kind: tok.kind))
+                }
+            } else {
+                _ = tokenizeUTF16Line([], language: language, state: &state)
+            }
+            if lineEnd >= total { break }
+            lineStart = lineEnd + 1
+        }
+        return allTokens
+    }
+
+    public static func tokenizeLine(_ line: String, language: Language, state: inout LexerState) -> [SyntaxToken] {
+        guard language != .plain else { return [] }
+        let units = Array(line.utf16.prefix(maxTokenizedLineUnits))
+        return tokenizeUTF16Line(units, language: language, state: &state)
+    }
+
+    /// Computes lexer state at the start of every chunk (`chunkSize` lines) in one fast pass.
+    public static func computeChunkStates(
+        utf16: [UInt16],
+        lineIndex: LineIndex,
+        language: Language,
+        chunkSize: Int = 200
+    ) -> [LexerState] {
+        guard language != .plain else { return [] }
+        let lineCount = lineIndex.lineCount
+        var states: [LexerState] = []
+        states.reserveCapacity((lineCount / chunkSize) + 1)
+        var state: LexerState = .normal
+
+        for line in 0..<lineCount {
+            if line % chunkSize == 0 {
+                states.append(state)
+            }
+            let r = lineIndex.utf16Range(forLine: line)
+            let end = min(r.location + r.length, r.location + maxTokenizedLineUnits)
+            if end > r.location {
+                let slice = Array(utf16[r.location..<end])
+                _ = tokenizeUTF16Line(slice, language: language, state: &state)
+            }
+        }
+        return states
+    }
+
+    public static func tokenizeUTF16Line(
+        _ u: [UInt16],
+        language: Language,
+        state: inout LexerState
+    ) -> [SyntaxToken] {
+        switch language {
+        case .plain:
+            return []
+        case .markdown:
+            return tokenizeMarkdownLine(u, state: &state)
+        case .html, .xml:
+            return tokenizeMarkupLine(u, state: &state)
+        case .json:
+            return tokenizeJSONLine(u)
+        case .yaml, .toml:
+            return tokenizeConfigLine(u, isTOML: language == .toml)
+        case .diff:
+            return tokenizeDiffLine(u)
+        case .css:
+            return tokenizeCSSLine(u, state: &state)
+        default:
+            return tokenizeCodeLine(u, language: language, state: &state)
+        }
+    }
+
+    // MARK: - Code Tokenizer
+
+    private static func tokenizeCodeLine(
+        _ u: [UInt16],
+        language: Language,
+        state: inout LexerState
+    ) -> [SyntaxToken] {
+        let n = u.count
+        var i = 0
+        var tokens: [SyntaxToken] = []
+        let keywords = keywordSet(for: language)
+        let usesHashComment = (language == .python || language == .shell || language == .ruby || language == .dockerfile || language == .makefile)
+        let usesDashComment = (language == .sql)
+        let usesSlashComment = !usesHashComment && !usesDashComment
+        let supportsNestedComments = (language == .swift || language == .rust)
+        let supportsBackticks = (language == .javascript || language == .typescript || language == .go)
+        let supportsTripleQuotes = (language == .python || language == .swift)
+
+        while i < n {
+            // Continue multiline states
+            switch state {
+            case .blockComment(var depth):
+                let start = i
+                while i < n {
+                    if supportsNestedComments && i + 1 < n && u[i] == 47 && u[i + 1] == 42 { // /*
+                        depth += 1
+                        i += 2
+                    } else if i + 1 < n && u[i] == 42 && u[i + 1] == 47 { // */
+                        depth -= 1
+                        i += 2
+                        if depth <= 0 {
+                            state = .normal
+                            break
+                        }
+                    } else {
+                        i += 1
+                    }
+                }
+                if case .blockComment = state {
+                    state = .blockComment(depth: depth)
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+
+            case .tripleQuote(let q):
+                let start = i
+                while i < n {
+                    if u[i] == 92 && i + 1 < n { // backslash escape
+                        i += 2
+                        continue
+                    }
+                    if i + 2 < n && u[i] == q && u[i + 1] == q && u[i + 2] == q {
+                        i += 3
+                        state = .normal
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+
+            case .templateString:
+                let start = i
+                while i < n {
+                    if u[i] == 92 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if u[i] == 96 { // `
+                        i += 1
+                        state = .normal
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+
+            default:
+                break
+            }
+
+            let c = u[i]
+
+            // Whitespace
+            if c == 32 || c == 9 || c == 13 {
+                i += 1
+                continue
+            }
+
+            // Line comments
+            if usesSlashComment && i + 1 < n && c == 47 && u[i + 1] == 47 { // //
+                tokens.append(SyntaxToken(location: i, length: n - i, kind: .comment))
+                break
+            }
+            if usesHashComment && c == 35 { // #
+                tokens.append(SyntaxToken(location: i, length: n - i, kind: .comment))
+                break
+            }
+            if usesDashComment && i + 1 < n && c == 45 && u[i + 1] == 45 { // --
+                tokens.append(SyntaxToken(location: i, length: n - i, kind: .comment))
+                break
+            }
+
+            // Block comments /* ... */
+            if (usesSlashComment || usesDashComment) && i + 1 < n && c == 47 && u[i + 1] == 42 {
+                let start = i
+                i += 2
+                var depth = 1
+                while i < n {
+                    if supportsNestedComments && i + 1 < n && u[i] == 47 && u[i + 1] == 42 {
+                        depth += 1
+                        i += 2
+                    } else if i + 1 < n && u[i] == 42 && u[i + 1] == 47 {
+                        depth -= 1
+                        i += 2
+                        if depth == 0 { break }
+                    } else {
+                        i += 1
+                    }
+                }
+                if depth > 0 { state = .blockComment(depth: depth) }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+            }
+
+            // Triple-quoted strings
+            if supportsTripleQuotes && (c == 34 || c == 39) && i + 2 < n && u[i + 1] == c && u[i + 2] == c {
+                let start = i
+                let q = c
+                i += 3
+                var closed = false
+                while i < n {
+                    if u[i] == 92 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if i + 2 < n && u[i] == q && u[i + 1] == q && u[i + 2] == q {
+                        i += 3
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { state = .tripleQuote(q) }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+
+            // Backtick template strings
+            if supportsBackticks && c == 96 {
+                let start = i
+                i += 1
+                var closed = false
+                while i < n {
+                    if u[i] == 92 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if u[i] == 96 {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { state = .templateString }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+
+            // Single/double quoted strings
+            if c == 34 || (c == 39 && language != .rust) {
+                let start = i
+                let q = c
+                i += 1
+                while i < n {
+                    if u[i] == 92 && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if u[i] == q {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+
+            // Rust char / lifetime
+            if c == 39 && language == .rust {
+                let start = i
+                if i + 2 < n && u[i + 1] == 92 && i + 3 < n && u[i + 3] == 39 {
+                    i += 4
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                    continue
+                } else if i + 2 < n && u[i + 2] == 39 {
+                    i += 3
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                    continue
+                } else {
+                    i += 1
+                    while i < n && isIdentContinue(u[i]) { i += 1 }
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .attribute))
+                    continue
+                }
+            }
+
+            // Attributes / decorators / preprocessor directives (@foo, #include)
+            if c == 64 || (c == 35 && (language == .c || language == .cpp || language == .objc || language == .swift)) {
+                let start = i
+                i += 1
+                while i < n && isIdentContinue(u[i]) { i += 1 }
+                if i > start + 1 {
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .attribute))
+                    continue
+                }
+            }
+
+            // Numbers
+            if isDigit(c) || (c == 46 && i + 1 < n && isDigit(u[i + 1])) {
+                let start = i
+                if c == 48 && i + 1 < n && (u[i + 1] == 120 || u[i + 1] == 88 || u[i + 1] == 98 || u[i + 1] == 66) {
+                    i += 2
+                    while i < n && (isHexDigit(u[i]) || u[i] == 95) { i += 1 }
+                } else {
+                    while i < n && (isDigit(u[i]) || u[i] == 95 || u[i] == 46) { i += 1 }
+                    if i < n && (u[i] == 101 || u[i] == 69) {
+                        i += 1
+                        if i < n && (u[i] == 43 || u[i] == 45) { i += 1 }
+                        while i < n && isDigit(u[i]) { i += 1 }
+                    }
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .number))
+                continue
+            }
+
+            // Identifiers / keywords / types / function calls
+            if isIdentStart(c) {
+                let start = i
+                let precededByDot = start > 0 && u[start - 1] == 46
+                i += 1
+                while i < n && isIdentContinue(u[i]) { i += 1 }
+                let word = String(utf16CodeUnits: Array(u[start..<i]), count: i - start)
+                let lookup = (language == .sql || language == .dockerfile) ? word.lowercased() : word
+
+                // Peek next non-space char for function call
+                var peek = i
+                while peek < n && (u[peek] == 32 || u[peek] == 9) { peek += 1 }
+                let followedByParen = peek < n && u[peek] == 40 // '('
+
+                let kind: TokenKind
+                if keywords.contains(lookup) {
+                    kind = .keyword
+                } else if builtinTypes.contains(word) || (c >= 65 && c <= 90 && word.count > 1 && !word.allSatisfy({ $0.isUppercase || $0 == "_" || $0.isNumber })) {
+                    kind = .type
+                } else if followedByParen {
+                    kind = .function
+                } else if precededByDot {
+                    kind = .property
+                } else {
+                    kind = .plain
+                }
+
+                if kind != .plain {
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: kind))
+                }
+                continue
+            }
+
+            i += 1
+        }
+
+        return tokens
+    }
+
+    // MARK: - HTML / XML Tokenizer
+
+    private static func tokenizeMarkupLine(_ u: [UInt16], state: inout LexerState) -> [SyntaxToken] {
+        let n = u.count
+        var i = 0
+        var tokens: [SyntaxToken] = []
+
+        while i < n {
+            if case .htmlComment = state {
+                let start = i
+                while i < n {
+                    if i + 2 < n && u[i] == 45 && u[i + 1] == 45 && u[i + 2] == 62 { // -->
+                        i += 3
+                        state = .normal
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+            }
+
+            let c = u[i]
+            // Comment start <!--
+            if c == 60 && i + 3 < n && u[i + 1] == 33 && u[i + 2] == 45 && u[i + 3] == 45 {
+                let start = i
+                i += 4
+                var closed = false
+                while i < n {
+                    if i + 2 < n && u[i] == 45 && u[i + 1] == 45 && u[i + 2] == 62 {
+                        i += 3
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { state = .htmlComment }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+            }
+
+            // Tag <...>
+            if c == 60 {
+                let openStart = i
+                i += 1
+                if i < n && (u[i] == 47 || u[i] == 33 || u[i] == 63) { i += 1 }
+                tokens.append(SyntaxToken(location: openStart, length: i - openStart, kind: .punctuation))
+
+                // Tag name
+                let nameStart = i
+                while i < n && (isIdentContinue(u[i]) || u[i] == 45 || u[i] == 58) { i += 1 }
+                if i > nameStart {
+                    tokens.append(SyntaxToken(location: nameStart, length: i - nameStart, kind: .tag))
+                }
+
+                // Attributes inside tag
+                while i < n && u[i] != 62 {
+                    let ch = u[i]
+                    if ch == 32 || ch == 9 {
+                        i += 1
+                        continue
+                    }
+                    if ch == 47 && i + 1 < n && u[i + 1] == 62 {
+                        tokens.append(SyntaxToken(location: i, length: 2, kind: .punctuation))
+                        i += 2
+                        break
+                    }
+                    if ch == 34 || ch == 39 {
+                        let sStart = i
+                        let q = ch
+                        i += 1
+                        while i < n && u[i] != q { i += 1 }
+                        if i < n { i += 1 }
+                        tokens.append(SyntaxToken(location: sStart, length: i - sStart, kind: .string))
+                        continue
+                    }
+                    if isIdentStart(ch) || ch == 58 || ch == 64 {
+                        let aStart = i
+                        i += 1
+                        while i < n && (isIdentContinue(u[i]) || u[i] == 45 || u[i] == 58) { i += 1 }
+                        tokens.append(SyntaxToken(location: aStart, length: i - aStart, kind: .attribute))
+                        continue
+                    }
+                    if ch == 61 { // '='
+                        tokens.append(SyntaxToken(location: i, length: 1, kind: .punctuation))
+                    }
+                    i += 1
+                }
+                if i < n && u[i] == 62 {
+                    tokens.append(SyntaxToken(location: i, length: 1, kind: .punctuation))
+                    i += 1
+                }
+                continue
+            }
+
+            // Entities &amp;
+            if c == 38 {
+                let start = i
+                var j = i + 1
+                while j < n && j - start < 12 && u[j] != 59 && u[j] != 32 && u[j] != 60 { j += 1 }
+                if j < n && u[j] == 59 {
+                    tokens.append(SyntaxToken(location: start, length: j - start + 1, kind: .number))
+                    i = j + 1
+                    continue
+                }
+            }
+
+            i += 1
+        }
+        return tokens
+    }
+
+    // MARK: - CSS Tokenizer
+
+    private static func tokenizeCSSLine(_ u: [UInt16], state: inout LexerState) -> [SyntaxToken] {
+        let n = u.count
+        var i = 0
+        var tokens: [SyntaxToken] = []
+
+        while i < n {
+            if case .blockComment = state {
+                let start = i
+                while i < n {
+                    if i + 1 < n && u[i] == 42 && u[i + 1] == 47 {
+                        i += 2
+                        state = .normal
+                        break
+                    }
+                    i += 1
+                }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+            }
+
+            let c = u[i]
+            if c == 47 && i + 1 < n && u[i + 1] == 42 {
+                let start = i
+                i += 2
+                var closed = false
+                while i < n {
+                    if i + 1 < n && u[i] == 42 && u[i + 1] == 47 {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { state = .blockComment(depth: 1) }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .comment))
+                continue
+            }
+            if c == 34 || c == 39 {
+                let start = i
+                let q = c
+                i += 1
+                while i < n && u[i] != q {
+                    if u[i] == 92 && i + 1 < n { i += 2; continue }
+                    i += 1
+                }
+                if i < n { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+            if c == 64 { // @media, @keyframes
+                let start = i
+                i += 1
+                while i < n && (isIdentContinue(u[i]) || u[i] == 45) { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .keyword))
+                continue
+            }
+            if c == 35 { // #hex or #id
+                let start = i
+                i += 1
+                while i < n && (isIdentContinue(u[i]) || u[i] == 45) { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .number))
+                continue
+            }
+            if isDigit(c) {
+                let start = i
+                while i < n && (isDigit(u[i]) || u[i] == 46 || isIdentStart(u[i]) || u[i] == 37) { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .number))
+                continue
+            }
+            if isIdentStart(c) || c == 45 {
+                let start = i
+                i += 1
+                while i < n && (isIdentContinue(u[i]) || u[i] == 45) { i += 1 }
+                var peek = i
+                while peek < n && u[peek] == 32 { peek += 1 }
+                if peek < n && u[peek] == 58 { // property:
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .property))
+                } else if peek < n && u[peek] == 40 { // function(
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .function))
+                } else if start > 0 && u[start - 1] == 46 {
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .tag))
+                }
+                continue
+            }
+            i += 1
+        }
+        return tokens
+    }
+
+    // MARK: - JSON / YAML / TOML / Diff / Markdown
+
+    private static func tokenizeJSONLine(_ u: [UInt16]) -> [SyntaxToken] {
+        let n = u.count
+        var i = 0
+        var tokens: [SyntaxToken] = []
+        while i < n {
+            let c = u[i]
+            if c == 34 {
+                let start = i
+                i += 1
+                while i < n {
+                    if u[i] == 92 && i + 1 < n { i += 2; continue }
+                    if u[i] == 34 { i += 1; break }
+                    i += 1
+                }
+                var peek = i
+                while peek < n && (u[peek] == 32 || u[peek] == 9) { peek += 1 }
+                let isKey = peek < n && u[peek] == 58
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: isKey ? .property : .string))
+                continue
+            }
+            if isDigit(c) || (c == 45 && i + 1 < n && isDigit(u[i + 1])) {
+                let start = i
+                i += 1
+                while i < n && (isDigit(u[i]) || u[i] == 46 || u[i] == 101 || u[i] == 69 || u[i] == 43 || u[i] == 45) { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .number))
+                continue
+            }
+            if isIdentStart(c) {
+                let start = i
+                while i < n && isIdentContinue(u[i]) { i += 1 }
+                let w = String(utf16CodeUnits: Array(u[start..<i]), count: i - start)
+                if w == "true" || w == "false" || w == "null" {
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .keyword))
+                }
+                continue
+            }
+            i += 1
+        }
+        return tokens
+    }
+
+    private static func tokenizeConfigLine(_ u: [UInt16], isTOML: Bool) -> [SyntaxToken] {
+        let n = u.count
+        var i = 0
+        var tokens: [SyntaxToken] = []
+        while i < n && (u[i] == 32 || u[i] == 9) { i += 1 }
+        guard i < n else { return [] }
+
+        if u[i] == 35 { // # comment
+            return [SyntaxToken(location: i, length: n - i, kind: .comment)]
+        }
+        if isTOML && u[i] == 91 { // [section]
+            return [SyntaxToken(location: i, length: n - i, kind: .heading)]
+        }
+        if !isTOML && u[i] == 45 && i + 1 < n && u[i + 1] == 32 {
+            tokens.append(SyntaxToken(location: i, length: 1, kind: .punctuation))
+            i += 2
+        }
+
+        // Key before ':' or '='
+        let sep: UInt16 = isTOML ? 61 : 58
+        var sepIdx: Int?
+        var j = i
+        while j < n {
+            if u[j] == 34 || u[j] == 39 { break }
+            if u[j] == sep && (isTOML || j + 1 == n || u[j + 1] == 32) {
+                sepIdx = j
+                break
+            }
+            j += 1
+        }
+        if let s = sepIdx {
+            tokens.append(SyntaxToken(location: i, length: s - i, kind: .property))
+            i = s + 1
+        }
+
+        while i < n {
+            let c = u[i]
+            if c == 35 && (i == 0 || u[i - 1] == 32) {
+                tokens.append(SyntaxToken(location: i, length: n - i, kind: .comment))
+                break
+            }
+            if c == 34 || c == 39 {
+                let start = i
+                let q = c
+                i += 1
+                while i < n && u[i] != q {
+                    if u[i] == 92 && i + 1 < n { i += 2; continue }
+                    i += 1
+                }
+                if i < n { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+            if isDigit(c) {
+                let start = i
+                while i < n && (isDigit(u[i]) || u[i] == 46 || u[i] == 45) { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .number))
+                continue
+            }
+            if isIdentStart(c) {
+                let start = i
+                while i < n && isIdentContinue(u[i]) { i += 1 }
+                let w = String(utf16CodeUnits: Array(u[start..<i]), count: i - start)
+                if w == "true" || w == "false" || w == "null" || w == "yes" || w == "no" {
+                    tokens.append(SyntaxToken(location: start, length: i - start, kind: .keyword))
+                }
+                continue
+            }
+            i += 1
+        }
+        return tokens
+    }
+
+    private static func tokenizeDiffLine(_ u: [UInt16]) -> [SyntaxToken] {
+        guard !u.isEmpty else { return [] }
+        switch u[0] {
+        case 43: // '+'
+            return [SyntaxToken(location: 0, length: u.count, kind: .diffAdded)]
+        case 45: // '-'
+            return [SyntaxToken(location: 0, length: u.count, kind: .diffRemoved)]
+        case 64: // '@'
+            return [SyntaxToken(location: 0, length: u.count, kind: .diffHunk)]
+        default:
+            return []
+        }
+    }
+
+    private static func tokenizeMarkdownLine(_ u: [UInt16], state: inout LexerState) -> [SyntaxToken] {
+        let n = u.count
+        var lead = 0
+        while lead < n && u[lead] == 32 { lead += 1 }
+
+        // Inside fenced code block
+        if case .markdownCodeFence(let marker, let count, let lang, let boxed) = state {
+            var m = lead
+            while m < n && u[m] == marker { m += 1 }
+            if m - lead >= count {
+                // Verify only whitespace follows closing fence
+                var rest = m
+                while rest < n && (u[rest] == 32 || u[rest] == 9) { rest += 1 }
+                if rest == n {
+                    state = .normal
+                    return [SyntaxToken(location: 0, length: n, kind: .punctuation)]
+                }
+            }
+            var inner = boxed.state
+            let innerTokens = tokenizeUTF16Line(u, language: lang, state: &inner)
+            state = .markdownCodeFence(marker: marker, count: count, language: lang, inner: BoxedLexerState(inner))
+            return innerTokens
+        }
+
+        guard lead < n else { return [] }
+
+        // Fence open ``` or ~~~
+        if u[lead] == 96 || u[lead] == 126 {
+            let marker = u[lead]
+            var m = lead
+            while m < n && u[m] == marker { m += 1 }
+            if m - lead >= 3 {
+                let info = String(utf16CodeUnits: Array(u[m..<n]), count: n - m)
+                    .trimmingCharacters(in: .whitespaces)
+                    .split(separator: " ")
+                    .first
+                    .map(String.init) ?? ""
+                let lang = Language.detect(extensionOrName: info)
+                state = .markdownCodeFence(marker: marker, count: m - lead, language: lang, inner: BoxedLexerState(.normal))
+                return [SyntaxToken(location: 0, length: n, kind: .punctuation)]
+            }
+        }
+
+        // Heading # ...
+        if u[lead] == 35 {
+            var h = lead
+            while h < n && u[h] == 35 { h += 1 }
+            if h - lead <= 6 && (h == n || u[h] == 32) {
+                return [SyntaxToken(location: 0, length: n, kind: .heading)]
+            }
+        }
+
+        // Blockquote
+        if u[lead] == 62 { // >
+            return [SyntaxToken(location: 0, length: n, kind: .comment)]
+        }
+
+        var tokens: [SyntaxToken] = []
+        // List bullet
+        if (u[lead] == 45 || u[lead] == 42 || u[lead] == 43) && lead + 1 < n && u[lead + 1] == 32 {
+            tokens.append(SyntaxToken(location: lead, length: 1, kind: .keyword))
+        }
+
+        // Inline spans: `code`, **bold**, [link](url)
+        var i = lead
+        while i < n {
+            if u[i] == 96 { // inline code
+                let start = i
+                i += 1
+                while i < n && u[i] != 96 { i += 1 }
+                if i < n { i += 1 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .string))
+                continue
+            }
+            if u[i] == 42 && i + 1 < n && u[i + 1] == 42 { // **bold**
+                let start = i
+                i += 2
+                while i + 1 < n && !(u[i] == 42 && u[i + 1] == 42) { i += 1 }
+                if i + 1 < n { i += 2 }
+                tokens.append(SyntaxToken(location: start, length: i - start, kind: .keyword))
+                continue
+            }
+            if u[i] == 91 { // [text](url)
+                let start = i
+                var j = i + 1
+                while j < n && u[j] != 93 { j += 1 }
+                if j + 1 < n && u[j] == 93 && u[j + 1] == 40 {
+                    tokens.append(SyntaxToken(location: start, length: j - start + 1, kind: .function))
+                    var k = j + 2
+                    while k < n && u[k] != 41 { k += 1 }
+                    if k < n { k += 1 }
+                    tokens.append(SyntaxToken(location: j + 1, length: k - (j + 1), kind: .string))
+                    i = k
+                    continue
+                }
+            }
+            i += 1
+        }
+        return tokens
+    }
+
+    // MARK: - Character Helpers & Keyword Tables
+
+    @inline(__always) private static func isDigit(_ c: UInt16) -> Bool { c >= 48 && c <= 57 }
+    @inline(__always) private static func isHexDigit(_ c: UInt16) -> Bool {
+        isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    }
+    @inline(__always) private static func isIdentStart(_ c: UInt16) -> Bool {
+        (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36
+    }
+    @inline(__always) private static func isIdentContinue(_ c: UInt16) -> Bool {
+        isIdentStart(c) || isDigit(c)
+    }
+
+    private static let builtinTypes: Set<String> = [
+        "String", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Double", "Float", "Bool", "Void", "Any", "AnyObject", "Never", "Optional", "Array", "Dictionary",
+        "Set", "Result", "Error", "Data", "URL", "Date", "UUID", "Task", "MainActor", "Sendable",
+        "Promise", "Record", "Partial", "Required", "Readonly", "Map", "WeakMap", "RegExp", "Error",
+        "Option", "Vec", "Box", "Arc", "Rc", "HashMap", "HashSet", "str", "usize", "isize", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64",
+        "int", "float", "bool", "char", "void", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "list", "dict", "tuple", "set", "bytes", "object", "None", "True", "False"
+    ]
+
+    private static func keywordSet(for language: Language) -> Set<String> {
+        switch language {
+        case .swift:
+            return ["import", "struct", "class", "enum", "protocol", "extension", "func", "init", "deinit",
+                    "let", "var", "if", "else", "guard", "switch", "case", "default", "for", "in", "while",
+                    "repeat", "return", "break", "continue", "throw", "throws", "rethrows", "try", "catch",
+                    "do", "async", "await", "actor", "public", "private", "fileprivate", "internal", "open",
+                    "static", "final", "override", "mutating", "nonmutating", "weak", "unowned", "lazy",
+                    "typealias", "associatedtype", "where", "some", "any", "inout", "defer", "true", "false",
+                    "nil", "self", "Self", "super", "as", "is", "nonisolated", "isolated", "consuming", "borrowing"]
+        case .typescript, .javascript:
+            return ["import", "export", "from", "default", "const", "let", "var", "function", "return",
+                    "if", "else", "switch", "case", "for", "of", "in", "while", "do", "break", "continue",
+                    "class", "extends", "implements", "interface", "type", "enum", "namespace", "new",
+                    "this", "super", "async", "await", "try", "catch", "finally", "throw", "typeof",
+                    "instanceof", "keyof", "readonly", "public", "private", "protected", "static", "as",
+                    "satisfies", "true", "false", "null", "undefined", "void", "yield", "delete", "declare"]
+        case .python:
+            return ["import", "from", "as", "def", "class", "return", "yield", "if", "elif", "else",
+                    "for", "in", "while", "break", "continue", "pass", "try", "except", "finally", "raise",
+                    "with", "lambda", "async", "await", "and", "or", "not", "is", "None", "True", "False",
+                    "global", "nonlocal", "del", "assert", "match", "case", "self"]
+        case .rust:
+            return ["use", "mod", "pub", "crate", "super", "self", "Self", "fn", "let", "mut", "const",
+                    "static", "struct", "enum", "trait", "impl", "type", "where", "for", "in", "loop",
+                    "while", "if", "else", "match", "return", "break", "continue", "async", "await",
+                    "move", "ref", "unsafe", "extern", "dyn", "as", "true", "false"]
+        case .go:
+            return ["package", "import", "func", "return", "var", "const", "type", "struct", "interface",
+                    "map", "chan", "if", "else", "switch", "case", "default", "for", "range", "break",
+                    "continue", "goto", "fallthrough", "defer", "go", "select", "true", "false", "nil", "iota"]
+        case .c, .cpp, .objc:
+            return ["auto", "break", "case", "const", "continue", "default", "do", "else", "enum", "extern",
+                    "for", "goto", "if", "inline", "register", "return", "sizeof", "static", "struct",
+                    "switch", "typedef", "union", "volatile", "while", "class", "namespace", "template",
+                    "typename", "public", "private", "protected", "virtual", "override", "final", "new",
+                    "delete", "this", "nullptr", "true", "false", "try", "catch", "throw", "using",
+                    "constexpr", "noexcept", "concept", "requires", "co_await", "co_return", "YES", "NO", "nil"]
+        case .java, .kotlin:
+            return ["package", "import", "public", "private", "protected", "internal", "class", "interface",
+                    "enum", "object", "data", "sealed", "abstract", "final", "open", "override", "static",
+                    "void", "fun", "val", "var", "return", "if", "else", "when", "switch", "case", "default",
+                    "for", "in", "while", "do", "break", "continue", "try", "catch", "finally", "throw",
+                    "throws", "new", "this", "super", "extends", "implements", "suspend", "true", "false", "null"]
+        case .shell:
+            return ["if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until",
+                    "case", "esac", "function", "return", "local", "export", "readonly", "set", "unset",
+                    "shift", "exit", "break", "continue", "true", "false", "echo", "printf", "cd", "source"]
+        case .sql:
+            return ["select", "from", "where", "join", "inner", "left", "right", "outer", "full", "on",
+                    "as", "group", "by", "order", "having", "limit", "offset", "insert", "into", "values",
+                    "update", "set", "delete", "create", "alter", "drop", "table", "index", "view", "with",
+                    "union", "all", "distinct", "and", "or", "not", "in", "is", "null", "like", "case",
+                    "when", "then", "else", "end", "asc", "desc", "primary", "key", "foreign", "references",
+                    "true", "false", "returning", "conflict", "do", "nothing"]
+        case .ruby:
+            return ["require", "require_relative", "module", "class", "def", "end", "if", "elsif", "else",
+                    "unless", "case", "when", "while", "until", "for", "in", "do", "begin", "rescue",
+                    "ensure", "raise", "return", "yield", "break", "next", "self", "super", "true", "false", "nil"]
+        case .php:
+            return ["namespace", "use", "class", "interface", "trait", "extends", "implements", "function",
+                    "fn", "public", "private", "protected", "static", "final", "abstract", "const", "return",
+                    "if", "elseif", "else", "switch", "case", "default", "match", "for", "foreach", "as",
+                    "while", "do", "break", "continue", "try", "catch", "finally", "throw", "new", "echo",
+                    "true", "false", "null"]
+        case .dockerfile:
+            return ["from", "run", "cmd", "label", "expose", "env", "add", "copy", "entrypoint", "volume",
+                    "user", "workdir", "arg", "onbuild", "stopsignal", "healthcheck", "shell", "as"]
+        case .makefile:
+            return ["ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "export", "define", "endef"]
+        default:
+            return []
+        }
+    }
+}

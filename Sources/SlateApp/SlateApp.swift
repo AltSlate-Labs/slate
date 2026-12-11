@@ -1,0 +1,188 @@
+import AppKit
+import SlateCore
+import SwiftUI
+
+@main
+struct SlateApp: App {
+    @NSApplicationDelegateAdaptor(SlateAppDelegate.self) var appDelegate
+    @State private var state = AppState()
+
+    var body: some Scene {
+        WindowGroup {
+            MainWindowView(state: state)
+                .frame(minWidth: 720, minHeight: 480)
+                .onAppear {
+                    appDelegate.bind(state: state)
+                    openInitialArgumentsIfNeeded()
+                }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1160, height: 760)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Open File or Folder…") {
+                    state.openPanel()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+
+                Button("Quick Open…") {
+                    if state.workspaceRoot != nil {
+                        state.isQuickOpenPresented.toggle()
+                    }
+                }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(state.workspaceRoot == nil)
+            }
+
+            CommandGroup(after: .textEditing) {
+                Button("Find in File…") {
+                    state.triggerFind()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(state.currentFile == nil)
+            }
+
+            CommandMenu("View") {
+                Button("Source") {
+                    state.setViewMode(.source)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(state.currentFile == nil)
+
+                Button("Preview") {
+                    state.setViewMode(.preview)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(!(state.currentFile?.supportsPreview ?? false))
+
+                Button("Git Diff") {
+                    state.setViewMode(.diff)
+                }
+                .keyboardShortcut("3", modifiers: .command)
+                .disabled(state.currentFile == nil || state.gitRepo == nil)
+
+                Divider()
+
+                Button(state.sidebarVisible ? "Hide Sidebar" : "Show Sidebar") {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        state.sidebarVisible.toggle()
+                    }
+                }
+                .keyboardShortcut("b", modifiers: .command)
+
+                Button("Toggle Word Wrap") {
+                    state.wordWrap.toggle()
+                }
+                .keyboardShortcut("z", modifiers: .option)
+
+                Button(state.appearance == .night ? "Switch to Day Mode" : "Switch to Night Mode") {
+                    state.toggleAppearance()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Next Diff Hunk") {
+                    state.jumpHunk(delta: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .disabled(state.viewMode != .diff)
+
+                Button("Previous Diff Hunk") {
+                    state.jumpHunk(delta: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+                .disabled(state.viewMode != .diff)
+
+                Divider()
+
+                Button("Zoom In") {
+                    state.zoomIn()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Zoom Out") {
+                    state.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Reset Zoom") {
+                    state.zoomReset()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Divider()
+
+                Button("Reload") {
+                    state.refreshAll()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+        }
+    }
+
+    private func openInitialArgumentsIfNeeded() {
+        guard !appDelegate.didProcessLaunchArgs else { return }
+        appDelegate.didProcessLaunchArgs = true
+
+        if let pending = appDelegate.pendingOpenURLs.first {
+            appDelegate.pendingOpenURLs.removeAll()
+            state.open(url: pending)
+            return
+        }
+
+        // Check CLI arguments (skipping executable path and macOS -psn / Apple flags)
+        let args = Array(CommandLine.arguments.dropFirst())
+        let cwd = FileManager.default.currentDirectoryPath
+        for arg in args {
+            if arg.hasPrefix("-") { continue }
+            let expanded = (arg as NSString).expandingTildeInPath
+            let url: URL
+            if expanded.hasPrefix("/") {
+                url = URL(fileURLWithPath: expanded)
+            } else {
+                url = URL(fileURLWithPath: cwd).appendingPathComponent(expanded)
+            }
+            if FileManager.default.fileExists(atPath: url.path) {
+                state.open(url: url)
+                return
+            }
+        }
+    }
+}
+
+@MainActor
+final class SlateAppDelegate: NSObject, NSApplicationDelegate {
+    weak var state: AppState?
+    var pendingOpenURLs: [URL] = []
+    var didProcessLaunchArgs = false
+
+    func bind(state: AppState) {
+        self.state = state
+        if !pendingOpenURLs.isEmpty {
+            let urls = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            if let first = urls.first {
+                state.open(url: first)
+            }
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        if let state {
+            state.open(url: first)
+        } else {
+            pendingOpenURLs.append(first)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
