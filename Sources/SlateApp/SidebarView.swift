@@ -145,24 +145,30 @@ private struct VirtualizedFileTreeView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = palette.sidebar.nsColor
 
-        let table = HoverableSidebarTableView()
+        let table = HoverableSidebarTableView(frame: NSRect(x: 0, y: 0, width: 232, height: 400))
         table.headerView = nil
         table.rowHeight = 25
         table.intercellSpacing = .zero
         table.selectionHighlightStyle = .none
         table.allowsMultipleSelection = false
         table.allowsEmptySelection = true
+        table.focusRingType = .none
         table.backgroundColor = palette.sidebar.nsColor
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.autoresizingMask = [.width]
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tree"))
+        col.width = 232
+        col.minWidth = 80
+        col.maxWidth = 10_000
         col.resizingMask = .autoresizingMask
         table.addTableColumn(col)
 
         table.delegate = context.coordinator
         table.dataSource = context.coordinator
-        table.target = context.coordinator
-        table.action = #selector(Coordinator.rowClicked(_:))
+        table.onRowClick = { [weak coord = context.coordinator] row in
+            coord?.handleRowClick(row)
+        }
         table.onHoverRowChanged = { [weak coord = context.coordinator] oldRow, newRow in
             coord?.handleHoverChange(oldRow: oldRow, newRow: newRow)
         }
@@ -244,8 +250,7 @@ private struct VirtualizedFileTreeView: NSViewRepresentable {
             }
         }
 
-        @objc func rowClicked(_ sender: NSTableView) {
-            let rowIdx = sender.clickedRow
+        func handleRowClick(_ rowIdx: Int) {
             let rows = state.flatTreeRows
             guard rowIdx >= 0 && rowIdx < rows.count else { return }
             let node = rows[rowIdx].node
@@ -304,23 +309,29 @@ private struct VirtualizedChangesListView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = palette.sidebar.nsColor
 
-        let table = HoverableSidebarTableView()
+        let table = HoverableSidebarTableView(frame: NSRect(x: 0, y: 0, width: 232, height: 400))
         table.headerView = nil
         table.rowHeight = 36
         table.intercellSpacing = .zero
         table.selectionHighlightStyle = .none
         table.allowsMultipleSelection = false
+        table.focusRingType = .none
         table.backgroundColor = palette.sidebar.nsColor
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.autoresizingMask = [.width]
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("changes"))
+        col.width = 232
+        col.minWidth = 80
+        col.maxWidth = 10_000
         col.resizingMask = .autoresizingMask
         table.addTableColumn(col)
 
         table.delegate = context.coordinator
         table.dataSource = context.coordinator
-        table.target = context.coordinator
-        table.action = #selector(Coordinator.rowClicked(_:))
+        table.onRowClick = { [weak coord = context.coordinator] row in
+            coord?.handleRowClick(row)
+        }
         table.onHoverRowChanged = { [weak coord = context.coordinator] oldRow, newRow in
             coord?.handleHoverChange(oldRow: oldRow, newRow: newRow)
         }
@@ -384,8 +395,7 @@ private struct VirtualizedChangesListView: NSViewRepresentable {
             }
         }
 
-        @objc func rowClicked(_ sender: NSTableView) {
-            let rowIdx = sender.clickedRow
+        func handleRowClick(_ rowIdx: Int) {
             guard rowIdx >= 0 && rowIdx < state.gitChanges.count else { return }
             let change = state.gitChanges[rowIdx]
             var isDir: ObjCBool = false
@@ -423,7 +433,55 @@ private struct VirtualizedChangesListView: NSViewRepresentable {
 private final class HoverableSidebarTableView: NSTableView {
     var hoveredRow: Int = -1
     var onHoverRowChanged: ((Int, Int) -> Void)?
+    var onRowClick: ((Int) -> Void)?
     private var tracking: NSTrackingArea?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        if let col = tableColumns.first {
+            let targetWidth = max(100, enclosingScrollView?.contentSize.width ?? bounds.width)
+            if abs(col.width - targetWidth) > 0.5 {
+                col.width = targetWidth
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        let r = row(at: pt)
+        if r >= 0 {
+            selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
+            onRowClick?(r)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let count = numberOfRows
+        guard count > 0 else { super.keyDown(with: event); return }
+        switch event.keyCode {
+        case 125: // Down arrow
+            let next = min(count - 1, max(0, selectedRow + 1))
+            selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+            scrollRowToVisible(next)
+            onRowClick?(next)
+        case 126: // Up arrow
+            let prev = max(0, (selectedRow < 0 ? 0 : selectedRow - 1))
+            selectRowIndexes(IndexSet(integer: prev), byExtendingSelection: false)
+            scrollRowToVisible(prev)
+            onRowClick?(prev)
+        case 36, 124, 123: // Return / Right / Left
+            if selectedRow >= 0 {
+                onRowClick?(selectedRow)
+            }
+        default:
+            super.keyDown(with: event)
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -480,6 +538,26 @@ private enum SidebarSymbolCache {
     }
 }
 
+@MainActor
+private enum SidebarTextStyles {
+    static let regularFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    static let mediumFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    static let subFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+    static let badgeFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .bold)
+    static let changeBadgeFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
+    static let statFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    static let middleTruncatePara: NSMutableParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingMiddle
+        return p
+    }()
+    static let headTruncatePara: NSMutableParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingHead
+        return p
+    }()
+}
+
 private final class FileTreeCellView: NSView {
     var row: FlatTreeRow?
     var isSelectedRow: Bool = false
@@ -525,14 +603,12 @@ private final class FileTreeCellView: NSView {
         let textX = indent + 33
         let textWidth = max(20, bounds.width - textX - rightReserve)
 
-        let font = NSFont.systemFont(ofSize: 12.5, weight: isSelectedRow ? .medium : .regular)
+        let font = isSelectedRow ? SidebarTextStyles.mediumFont : SidebarTextStyles.regularFont
         let textColor = (isSelectedRow || row.node.isDirectory) ? palette.ink.nsColor : palette.inkSecondary.nsColor
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingMiddle
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: textColor,
-            .paragraphStyle: para
+            .paragraphStyle: SidebarTextStyles.middleTruncatePara
         ]
 
         let label = row.isLoading ? "\(row.node.name) …" : row.node.name
@@ -540,13 +616,12 @@ private final class FileTreeCellView: NSView {
         (label as NSString).draw(in: NSRect(x: textX, y: textY, width: textWidth, height: 18), withAttributes: attrs)
 
         if let gitStatus {
-            let badgeFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .bold)
             let badgeAttrs: [NSAttributedString.Key: Any] = [
-                .font: badgeFont,
+                .font: SidebarTextStyles.badgeFont,
                 .foregroundColor: palette.nsColor(for: gitStatus)
             ]
             (gitStatus.badge as NSString).draw(
-                at: NSPoint(x: bounds.width - 20, y: (bounds.height - badgeFont.pointSize - 3) * 0.5),
+                at: NSPoint(x: bounds.width - 20, y: (bounds.height - SidebarTextStyles.badgeFont.pointSize - 3) * 0.5),
                 withAttributes: badgeAttrs
             )
         }
@@ -582,53 +657,45 @@ private final class ChangeRowCellView: NSView {
             path.fill()
         }
 
-        let badgeFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
         (change.status.badge as NSString).draw(
-            at: NSPoint(x: 14, y: (bounds.height - badgeFont.pointSize - 3) * 0.5),
-            withAttributes: [.font: badgeFont, .foregroundColor: palette.nsColor(for: change.status)]
+            at: NSPoint(x: 14, y: (bounds.height - SidebarTextStyles.changeBadgeFont.pointSize - 3) * 0.5),
+            withAttributes: [.font: SidebarTextStyles.changeBadgeFont, .foregroundColor: palette.nsColor(for: change.status)]
         )
 
         var rightX = bounds.width - 12
-        let statFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         if change.deletions > 0 {
             let s = "-\(change.deletions)" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: statFont, .foregroundColor: palette.diffRemovedText.nsColor]
+            let attrs: [NSAttributedString.Key: Any] = [.font: SidebarTextStyles.statFont, .foregroundColor: palette.diffRemovedText.nsColor]
             let w = s.size(withAttributes: attrs).width
             rightX -= w
-            s.draw(at: NSPoint(x: rightX, y: (bounds.height - statFont.pointSize - 3) * 0.5), withAttributes: attrs)
+            s.draw(at: NSPoint(x: rightX, y: (bounds.height - SidebarTextStyles.statFont.pointSize - 3) * 0.5), withAttributes: attrs)
             rightX -= 4
         }
         if change.additions > 0 {
             let s = "+\(change.additions)" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: statFont, .foregroundColor: palette.diffAddedText.nsColor]
+            let attrs: [NSAttributedString.Key: Any] = [.font: SidebarTextStyles.statFont, .foregroundColor: palette.diffAddedText.nsColor]
             let w = s.size(withAttributes: attrs).width
             rightX -= w
-            s.draw(at: NSPoint(x: rightX, y: (bounds.height - statFont.pointSize - 3) * 0.5), withAttributes: attrs)
+            s.draw(at: NSPoint(x: rightX, y: (bounds.height - SidebarTextStyles.statFont.pointSize - 3) * 0.5), withAttributes: attrs)
             rightX -= 6
         }
 
         let textX: CGFloat = 32
         let textW = max(20, rightX - textX)
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingMiddle
-
-        let nameFont = NSFont.systemFont(ofSize: 12.5, weight: isSelectedRow ? .medium : .regular)
+        let nameFont = isSelectedRow ? SidebarTextStyles.mediumFont : SidebarTextStyles.regularFont
         let dir = (change.relativePath as NSString).deletingLastPathComponent
         let hasDir = !dir.isEmpty && dir != "."
         let nameY: CGFloat = hasDir ? 4 : (bounds.height - nameFont.pointSize - 3) * 0.5
 
         (change.url.lastPathComponent as NSString).draw(
             in: NSRect(x: textX, y: nameY, width: textW, height: 16),
-            withAttributes: [.font: nameFont, .foregroundColor: palette.ink.nsColor, .paragraphStyle: para]
+            withAttributes: [.font: nameFont, .foregroundColor: palette.ink.nsColor, .paragraphStyle: SidebarTextStyles.middleTruncatePara]
         )
 
         if hasDir {
-            let dirPara = NSMutableParagraphStyle()
-            dirPara.lineBreakMode = .byTruncatingHead
-            let dirFont = NSFont.systemFont(ofSize: 10.5)
             (dir as NSString).draw(
                 in: NSRect(x: textX, y: 20, width: textW, height: 14),
-                withAttributes: [.font: dirFont, .foregroundColor: palette.inkMuted.nsColor, .paragraphStyle: dirPara]
+                withAttributes: [.font: SidebarTextStyles.subFont, .foregroundColor: palette.inkMuted.nsColor, .paragraphStyle: SidebarTextStyles.headTruncatePara]
             )
         }
     }

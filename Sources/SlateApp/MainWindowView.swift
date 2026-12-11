@@ -254,30 +254,39 @@ struct MainWindowView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(p.canvas.color)
-            } else if state.viewMode == .preview && file.supportsPreview {
-                PreviewView(
-                    file: file,
-                    workspaceRoot: state.workspaceRoot,
-                    payload: state.documentPayload,
-                    documentVersion: state.documentVersion,
-                    appearance: state.appearance,
-                    fontSize: state.fontSize,
-                    onOpenLocalFile: { url in
-                        state.selectFile(url)
-                    }
-                )
-                .background(p.canvas.color)
             } else {
-                CodeReaderView(
-                    payload: state.documentPayload,
-                    documentVersion: state.documentVersion,
-                    fileURL: file.url,
-                    language: file.language,
-                    palette: p,
-                    fontSize: state.fontSize,
-                    wordWrap: state.wordWrap,
-                    findTrigger: state.findTrigger
-                )
+                // Keep Source & Preview views mounted so ⌘1 <-> ⌘2 switching is 0ms with preserved scroll
+                ZStack {
+                    CodeReaderView(
+                        payload: state.documentPayload,
+                        documentVersion: state.documentVersion,
+                        fileURL: file.url,
+                        language: file.language,
+                        palette: p,
+                        fontSize: state.fontSize,
+                        wordWrap: state.wordWrap,
+                        findTrigger: state.findTrigger
+                    )
+                    .opacity(state.viewMode == .source ? 1 : 0)
+                    .allowsHitTesting(state.viewMode == .source)
+
+                    if file.supportsPreview {
+                        PreviewView(
+                            file: file,
+                            workspaceRoot: state.workspaceRoot,
+                            payload: state.documentPayload,
+                            documentVersion: state.documentVersion,
+                            appearance: state.appearance,
+                            fontSize: state.fontSize,
+                            onOpenLocalFile: { url in
+                                state.selectFile(url)
+                            }
+                        )
+                        .background(p.canvas.color)
+                        .opacity(state.viewMode == .preview ? 1 : 0)
+                        .allowsHitTesting(state.viewMode == .preview)
+                    }
+                }
             }
         } else {
             welcomeCanvas

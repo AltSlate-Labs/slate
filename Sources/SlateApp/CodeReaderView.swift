@@ -25,7 +25,7 @@ struct CodeReaderView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = palette.canvas.nsColor
 
-        // Explicit TextKit 1 stack with non-contiguous layout for instant opening of huge files
+        // Explicit TextKit 1 stack with non-contiguous layout + render-only temporary attributes
         let textStorage = NSTextStorage()
         let layoutManager = NSLayoutManager()
         layoutManager.allowsNonContiguousLayout = true
@@ -36,7 +36,7 @@ struct CodeReaderView: NSViewRepresentable {
         textContainer.heightTracksTextView = false
         layoutManager.addTextContainer(textContainer)
 
-        let textView = ReadOnlyCodeTextView(frame: .zero, textContainer: textContainer)
+        let textView = ReadOnlyCodeTextView(frame: NSRect(x: 0, y: 0, width: 900, height: 700), textContainer: textContainer)
         textView.isEditable = false
         textView.isSelectable = true
         textView.allowsUndo = false
@@ -49,7 +49,7 @@ struct CodeReaderView: NSViewRepresentable {
         textView.isHorizontallyResizable = !wordWrap
         textView.isVerticallyResizable = true
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.minSize = NSSize(width: 0, height: 0)
+        textView.minSize = NSSize(width: 200, height: 200)
         textView.autoresizingMask = wordWrap ? [.width] : []
 
         scrollView.documentView = textView
@@ -89,7 +89,7 @@ struct CodeReaderView: NSViewRepresentable {
         private weak var textView: ReadOnlyCodeTextView?
         private weak var gutter: LineNumberGutterView?
 
-        private var lastFileURL: URL?
+        private var lastPayloadFileURL: URL?
         private var lastDocumentVersion: Int = -1
         private var lastLanguage: Language = .plain
         private var lastPaletteMode: AppearanceMode?
@@ -100,12 +100,15 @@ struct CodeReaderView: NSViewRepresentable {
         private var currentLanguage: Language = .plain
         private var currentPalette: SlatePalette = .day
         private var currentFontSize: CGFloat = 13.5
+        private var currentWordWrap: Bool = false
 
         private var payload: DocumentPayload = .empty
         private var highlightedChunks: Set<Int> = []
+        private var colorCache: [TokenKind: NSColor] = [:]
         private let chunkSize = 200
         private var boundsObserver: NSObjectProtocol?
         private var frameObserver: NSObjectProtocol?
+        private var clipFrameObserver: NSObjectProtocol?
 
         fileprivate func attach(scrollView: NSScrollView, textView: ReadOnlyCodeTextView, gutter: LineNumberGutterView) {
             self.scrollView = scrollView
@@ -119,6 +122,19 @@ struct CodeReaderView: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    self?.highlightVisibleChunks()
+                    self?.gutter?.needsDisplay = true
+                }
+            }
+
+            scrollView.contentView.postsFrameChangedNotifications = true
+            clipFrameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncTextViewMinSize()
                     self?.highlightVisibleChunks()
                     self?.gutter?.needsDisplay = true
                 }
@@ -140,8 +156,48 @@ struct CodeReaderView: NSViewRepresentable {
         func detach() {
             if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs) }
             if let obs = frameObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = clipFrameObserver { NotificationCenter.default.removeObserver(obs) }
             boundsObserver = nil
             frameObserver = nil
+            clipFrameObserver = nil
+        }
+
+        private func rebuildColorCache(for palette: SlatePalette) {
+            colorCache = [
+                .keyword: palette.synKeyword.nsColor,
+                .type: palette.synType.nsColor,
+                .string: palette.synString.nsColor,
+                .number: palette.synNumber.nsColor,
+                .comment: palette.synComment.nsColor,
+                .function: palette.synFunction.nsColor,
+                .property: palette.synProperty.nsColor,
+                .tag: palette.synTag.nsColor,
+                .attribute: palette.synAttribute.nsColor,
+                .heading: palette.synHeading.nsColor,
+                .punctuation: palette.synPunctuation.nsColor,
+                .diffAdded: palette.diffAddedText.nsColor,
+                .diffRemoved: palette.diffRemovedText.nsColor,
+                .diffHunk: palette.diffHunkText.nsColor
+            ]
+        }
+
+        private func syncTextViewMinSize() {
+            guard let scrollView, let textView else { return }
+            let clipSize = scrollView.contentSize
+            guard clipSize.width > 10 && clipSize.height > 10 else { return }
+            textView.minSize = clipSize
+            var frame = textView.frame
+            if currentWordWrap {
+                frame.size.width = clipSize.width
+                frame.size.height = max(frame.size.height, clipSize.height)
+            } else {
+                frame.size.width = max(frame.size.width, clipSize.width)
+                frame.size.height = max(frame.size.height, clipSize.height)
+            }
+            if abs(frame.size.width - textView.frame.size.width) > 0.5 ||
+                abs(frame.size.height - textView.frame.size.height) > 0.5 {
+                textView.frame = frame
+            }
         }
 
         func update(
@@ -159,11 +215,17 @@ struct CodeReaderView: NSViewRepresentable {
             currentLanguage = language
             currentPalette = palette
             currentFontSize = fontSize
+            currentWordWrap = wordWrap
 
-            let fileChanged = (fileURL != lastFileURL)
-            let contentChanged = (documentVersion != lastDocumentVersion) || fileChanged || (language != lastLanguage)
+            let payloadMatchesFile = (fileURL == nil) || (payload.fileURL == nil) || (payload.fileURL == fileURL)
+            let fileChanged = (payload.fileURL != lastPayloadFileURL)
+            let contentChanged = payloadMatchesFile && ((documentVersion != lastDocumentVersion) || fileChanged || (language != lastLanguage))
             let styleChanged = (palette.mode != lastPaletteMode) || (abs(fontSize - lastFontSize) > 0.01)
             let wrapChanged = (wordWrap != lastWordWrap)
+
+            if palette.mode != lastPaletteMode || colorCache.isEmpty {
+                rebuildColorCache(for: palette)
+            }
 
             if styleChanged {
                 scrollView.backgroundColor = palette.canvas.nsColor
@@ -180,7 +242,7 @@ struct CodeReaderView: NSViewRepresentable {
 
             if contentChanged {
                 let savedOrigin = fileChanged ? .zero : scrollView.contentView.bounds.origin
-                lastFileURL = fileURL
+                lastPayloadFileURL = payload.fileURL
                 lastDocumentVersion = documentVersion
                 lastLanguage = language
                 lastPaletteMode = palette.mode
@@ -214,20 +276,29 @@ struct CodeReaderView: NSViewRepresentable {
 
         private func applyWordWrap(_ wrap: Bool, scrollView: NSScrollView, textView: NSTextView) {
             guard let container = textView.textContainer else { return }
+            let clipSize = scrollView.contentSize
             scrollView.hasHorizontalScroller = !wrap
             textView.isHorizontallyResizable = !wrap
+            if clipSize.width > 10 && clipSize.height > 10 {
+                textView.minSize = clipSize
+            }
             if wrap {
-                let width = max(200, scrollView.contentSize.width - textView.textContainerInset.width * 2)
+                let width = max(200, clipSize.width - textView.textContainerInset.width * 2)
                 container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
                 container.widthTracksTextView = true
                 textView.autoresizingMask = [.width]
                 var frame = textView.frame
-                frame.size.width = scrollView.contentSize.width
+                frame.size.width = max(200, clipSize.width)
+                frame.size.height = max(frame.size.height, clipSize.height)
                 textView.frame = frame
             } else {
                 container.widthTracksTextView = false
                 container.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
                 textView.autoresizingMask = []
+                var frame = textView.frame
+                frame.size.width = max(frame.size.width, max(200, clipSize.width))
+                frame.size.height = max(frame.size.height, max(200, clipSize.height))
+                textView.frame = frame
             }
             gutter?.needsDisplay = true
         }
@@ -246,7 +317,7 @@ struct CodeReaderView: NSViewRepresentable {
         }
 
         private func loadPayload(_ newPayload: DocumentPayload, palette: SlatePalette, fontSize: CGFloat) {
-            guard let textView, let storage = textView.textStorage else { return }
+            guard let scrollView, let textView, let storage = textView.textStorage else { return }
             self.payload = newPayload
             highlightedChunks.removeAll()
 
@@ -255,20 +326,41 @@ struct CodeReaderView: NSViewRepresentable {
             storage.setAttributedString(NSAttributedString(string: newPayload.text, attributes: attrs))
             storage.endEditing()
 
+            // Never call usedRect(for:) on huge files (that forces full-document layout!).
+            // Instead lay out ONLY the visible viewport and estimate vertical frame from lineCount.
+            let clip = scrollView.contentSize
+            let safeW = max(clip.width, 600)
+            let safeH = max(clip.height, 400)
+            let estLineH = ceil(fontSize * 1.38 + 2)
+            let estH = max(safeH, CGFloat(newPayload.lineIndex.lineCount) * estLineH + 64)
+            textView.minSize = NSSize(width: safeW, height: safeH)
+            textView.frame = NSRect(origin: .zero, size: NSSize(width: safeW, height: estH))
+
+            if let lm = textView.layoutManager, let tc = textView.textContainer {
+                if storage.length > 0 {
+                    lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: storage.length))
+                }
+                lm.ensureLayout(forBoundingRect: NSRect(origin: .zero, size: NSSize(width: safeW, height: safeH + 400)), in: tc)
+            }
+
             gutter?.lineIndex = newPayload.lineIndex
             gutter?.updateThickness(lineCount: newPayload.lineIndex.lineCount)
             gutter?.needsDisplay = true
+            textView.needsDisplay = true
         }
 
         private func restyleBaseAttributes(palette: SlatePalette, fontSize: CGFloat) {
-            guard let storage = textView?.textStorage, storage.length > 0 else { return }
+            guard let textView, let storage = textView.textStorage, storage.length > 0 else { return }
+            let fullRange = NSRange(location: 0, length: storage.length)
+            textView.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
             let attrs = baseAttributes(palette: palette, fontSize: fontSize)
             storage.beginEditing()
-            storage.setAttributes(attrs, range: NSRange(location: 0, length: storage.length))
+            storage.setAttributes(attrs, range: fullRange)
             storage.endEditing()
         }
 
-        /// Highlights only the 200-line chunks intersecting the visible viewport (+ scroll buffer).
+        /// Highlights only visible 200-line chunks using render-only `addTemporaryAttribute`
+        /// (ZERO NSTextStorage.processEditing(), ZERO layout invalidation during scrolling!).
         private func highlightVisibleChunks(forceTopChunk: Bool = false) {
             let chunkStates = payload.chunkStates
             let lineIndex = payload.lineIndex
@@ -316,12 +408,10 @@ struct CodeReaderView: NSViewRepresentable {
             }
             guard !chunksToHighlight.isEmpty else { return }
 
-            let palette = currentPalette
             let lang = currentLanguage
             let totalLines = lineIndex.lineCount
             let maxLen = storage.length
 
-            storage.beginEditing()
             for chunk in chunksToHighlight {
                 highlightedChunks.insert(chunk)
                 let lineStart = chunk * chunkSize
@@ -331,17 +421,22 @@ struct CodeReaderView: NSViewRepresentable {
                 for line in lineStart..<lineEnd {
                     let r = lineIndex.utf16Range(forLine: line)
                     guard r.length > 0 && r.location + r.length <= maxLen else { continue }
-                    let sliceEnd = min(r.location + r.length, r.location + 8192)
-                    let slice = Array(utf16Units[r.location..<sliceEnd])
-                    let tokens = SyntaxHighlighter.tokenizeUTF16Line(slice, language: lang, state: &state)
+                    let sliceEnd = min(r.location + r.length, r.location + SyntaxHighlighter.maxTokenizedLineUnits)
+                    let tokens = SyntaxHighlighter.tokenizeUTF16Slice(
+                        utf16Units,
+                        range: r.location..<sliceEnd,
+                        language: lang,
+                        state: &state
+                    )
                     for tok in tokens where tok.kind != .plain {
+                        guard let color = colorCache[tok.kind] else { continue }
                         let absRange = NSRange(location: r.location + tok.location, length: tok.length)
                         guard absRange.location + absRange.length <= maxLen else { continue }
-                        storage.addAttribute(.foregroundColor, value: palette.nsColor(for: tok.kind), range: absRange)
+                        layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: absRange)
                     }
                 }
             }
-            storage.endEditing()
+            textView.needsDisplay = true
         }
     }
 }
@@ -360,6 +455,11 @@ private final class LineNumberGutterView: NSRulerView {
     }
     var lineIndex = LineIndex(text: "")
     private var gutterFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private let rightAlignedPara: NSMutableParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .right
+        return p
+    }()
 
     func updateThickness(lineCount: Int) {
         let digits = max(3, String(max(1, lineCount)).count)
@@ -391,12 +491,10 @@ private final class LineNumberGutterView: NSRulerView {
         let startLine = lineIndex.lineIndex(forUTF16Offset: charRange.location)
         let endLine = lineIndex.lineIndex(forUTF16Offset: charRange.location + charRange.length)
 
-        let para = NSMutableParagraphStyle()
-        para.alignment = .right
         let attrs: [NSAttributedString.Key: Any] = [
             .font: gutterFont,
             .foregroundColor: palette.gutterText.nsColor,
-            .paragraphStyle: para
+            .paragraphStyle: rightAlignedPara
         ]
 
         let textLen = storage.length

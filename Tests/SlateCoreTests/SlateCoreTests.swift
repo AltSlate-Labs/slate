@@ -193,12 +193,37 @@ struct SlateCoreTests {
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        let rootPath = tmpDir.standardizedFileURL.path
         let nodes = FileTreeScanner.children(of: tmpDir)
-        let flat = FileTreeScanner.flatten(root: tmpDir, childrenByDir: [tmpDir: nodes], expanded: [tmpDir], loading: [])
+        let flat = FileTreeScanner.flatten(rootPath: rootPath, childrenByPath: [rootPath: nodes], expandedPaths: [rootPath], loadingPaths: [])
         let elapsed = CFAbsoluteTimeGetCurrent() - t0
 
         #expect(nodes.count == 2000)
         #expect(flat.count == 2000)
         #expect(elapsed < 0.5)
+    }
+
+    @Test("LineIndex and chunk state scanner handle 50,000 lines in milliseconds")
+    func largeFileHighlightPerformance() {
+        let sampleLine = "public func computeScore(input: String, weight: Double = 1.5) -> Int { return input.count * 2 } // fast\n"
+        let bigDoc = String(repeating: sampleLine, count: 50_000)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let lineIndex = LineIndex(text: bigDoc)
+        let utf16 = Array(bigDoc.utf16)
+        let states = SyntaxHighlighter.computeChunkStates(utf16: utf16, lineIndex: lineIndex, language: .swift, chunkSize: 200)
+        // Highlight first visible 200 lines
+        var st = states[0]
+        var tokenCount = 0
+        for line in 0..<200 {
+            let r = lineIndex.utf16Range(forLine: line)
+            tokenCount += SyntaxHighlighter.tokenizeUTF16Slice(utf16, range: r.location..<(r.location + r.length), language: .swift, state: &st).count
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+
+        #expect(lineIndex.lineCount == 50_001)
+        #expect(states.count == 251)
+        #expect(tokenCount > 1000)
+        #expect(elapsed < 1.0)
     }
 }

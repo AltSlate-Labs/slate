@@ -21,19 +21,21 @@ enum DiffLayout: String, CaseIterable {
 
 /// Reference-type holder so SwiftUI never performs O(N) String equality diffs on large files.
 final class DocumentPayload: @unchecked Sendable {
+    let fileURL: URL?
     let text: String
     let lineIndex: LineIndex
     let utf16Units: [UInt16]
     let chunkStates: [LexerState]
 
-    init(text: String, lineIndex: LineIndex, utf16Units: [UInt16], chunkStates: [LexerState]) {
+    init(fileURL: URL?, text: String, lineIndex: LineIndex, utf16Units: [UInt16], chunkStates: [LexerState]) {
+        self.fileURL = fileURL
         self.text = text
         self.lineIndex = lineIndex
         self.utf16Units = utf16Units
         self.chunkStates = chunkStates
     }
 
-    static let empty = DocumentPayload(text: "", lineIndex: LineIndex(text: ""), utf16Units: [], chunkStates: [])
+    static let empty = DocumentPayload(fileURL: nil, text: "", lineIndex: LineIndex(text: ""), utf16Units: [], chunkStates: [])
 }
 
 @MainActor
@@ -58,10 +60,10 @@ final class AppState {
     var sidebarVisible: Bool = true
     var sidebarTab: SidebarTab = .files
 
-    // Virtualized sidebar backing data (avoid SwiftUI diffing large dictionaries/arrays)
-    @ObservationIgnored var expandedFolders: Set<URL> = []
-    @ObservationIgnored var loadingFolders: Set<URL> = []
-    @ObservationIgnored var folderChildren: [URL: [FileNode]] = [:]
+    // Virtualized sidebar backing data keyed by normalized path String (immune to URL trailing-slash differences)
+    @ObservationIgnored var expandedPaths: Set<String> = []
+    @ObservationIgnored var loadingPaths: Set<String> = []
+    @ObservationIgnored var folderChildrenByPath: [String: [FileNode]] = [:]
     @ObservationIgnored var flatTreeRows: [FlatTreeRow] = []
     var treeVersion: Int = 0
     var isWorkspaceLoading: Bool = false
@@ -105,12 +107,21 @@ final class AppState {
 
     private let fileWatcher = FileWatcher()
     private var workspaceTask: Task<Void, Never>?
-    private var folderTasks: [URL: Task<Void, Never>] = [:]
+    private var folderTasks: [String: Task<Void, Never>] = [:]
     private var fileLoadTask: Task<Void, Never>?
     private var diffTask: Task<Void, Never>?
     private var indexTask: Task<Void, Never>?
     private var gitRefreshTask: Task<Void, Never>?
     private var userExplicitlyChoseSourceForPreviewable: Bool = false
+
+    private struct CachedDocument {
+        let mtime: TimeInterval
+        let size: Int64
+        let payload: DocumentPayload
+    }
+    @ObservationIgnored private var documentCache: [String: CachedDocument] = [:]
+    @ObservationIgnored private var documentCacheOrder: [String] = []
+    private let maxCachedDocuments = 12
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: Self.appearanceKey),
@@ -248,15 +259,16 @@ final class AppState {
 
     func openWorkspace(_ root: URL, selectInitialFile: Bool = true) {
         let stdRoot = root.standardizedFileURL
+        let rootPath = stdRoot.path
         workspaceTask?.cancel()
         for (_, t) in folderTasks { t.cancel() }
         folderTasks.removeAll()
         indexTask?.cancel()
 
         workspaceRoot = stdRoot
-        expandedFolders = [stdRoot]
-        loadingFolders = []
-        folderChildren = [:]
+        expandedPaths = [rootPath]
+        loadingPaths = []
+        folderChildrenByPath = [:]
         flatTreeRows = []
         quickOpenItems = []
         quickOpenIndexedRoot = nil
@@ -276,8 +288,8 @@ final class AppState {
         // Load top-level directory completely off the main thread via POSIX readdir
         workspaceTask = Task {
             let children = await FileTreeScanner.childrenAsync(of: stdRoot)
-            guard !Task.isCancelled, self.workspaceRoot == stdRoot else { return }
-            self.folderChildren[stdRoot] = children
+            guard !Task.isCancelled, self.workspaceRoot?.path == rootPath else { return }
+            self.folderChildrenByPath[rootPath] = children
             self.isWorkspaceLoading = false
             self.rebuildFlatTree()
 
@@ -293,32 +305,33 @@ final class AppState {
 
     func toggleFolder(_ dir: URL) {
         let std = dir.standardizedFileURL
-        if expandedFolders.contains(std) {
-            expandedFolders.remove(std)
-            folderTasks[std]?.cancel()
-            folderTasks.removeValue(forKey: std)
-            loadingFolders.remove(std)
+        let path = std.path
+        if expandedPaths.contains(path) {
+            expandedPaths.remove(path)
+            folderTasks[path]?.cancel()
+            folderTasks.removeValue(forKey: path)
+            loadingPaths.remove(path)
             rebuildFlatTree()
             return
         }
 
-        expandedFolders.insert(std)
-        if folderChildren[std] != nil {
+        expandedPaths.insert(path)
+        if folderChildrenByPath[path] != nil {
             rebuildFlatTree()
             return
         }
 
-        loadingFolders.insert(std)
+        loadingPaths.insert(path)
         rebuildFlatTree()
 
-        folderTasks[std]?.cancel()
-        folderTasks[std] = Task {
+        folderTasks[path]?.cancel()
+        folderTasks[path] = Task {
             let children = await FileTreeScanner.childrenAsync(of: std)
             guard !Task.isCancelled else { return }
-            self.folderTasks.removeValue(forKey: std)
-            self.loadingFolders.remove(std)
-            self.folderChildren[std] = children
-            if self.expandedFolders.contains(std) {
+            self.folderTasks.removeValue(forKey: path)
+            self.loadingPaths.remove(path)
+            self.folderChildrenByPath[path] = children
+            if self.expandedPaths.contains(path) {
                 self.rebuildFlatTree()
             }
         }
@@ -370,12 +383,13 @@ final class AppState {
 
     func refreshAll() {
         if let root = workspaceRoot {
-            let expandedSnapshot = Array(expandedFolders)
+            let rootPath = root.standardizedFileURL.path
+            let expandedSnapshot = Array(expandedPaths)
             Task {
-                for dir in expandedSnapshot {
-                    let children = await FileTreeScanner.childrenAsync(of: dir)
-                    guard !Task.isCancelled, self.workspaceRoot == root else { return }
-                    self.folderChildren[dir] = children
+                for path in expandedSnapshot {
+                    let children = await FileTreeScanner.childrenAsync(of: URL(fileURLWithPath: path, isDirectory: true))
+                    guard !Task.isCancelled, self.workspaceRoot?.standardizedFileURL.path == rootPath else { return }
+                    self.folderChildrenByPath[path] = children
                 }
                 self.rebuildFlatTree()
             }
@@ -440,10 +454,10 @@ final class AppState {
             return
         }
         flatTreeRows = FileTreeScanner.flatten(
-            root: root,
-            childrenByDir: folderChildren,
-            expanded: expandedFolders,
-            loading: loadingFolders
+            rootPath: root.standardizedFileURL.path,
+            childrenByPath: folderChildrenByPath,
+            expandedPaths: expandedPaths,
+            loadingPaths: loadingPaths
         )
         treeVersion += 1
     }
@@ -458,23 +472,51 @@ final class AppState {
         }
     }
 
+    private func cacheStore(path: String, mtime: TimeInterval, size: Int64, payload: DocumentPayload) {
+        // Keep total cached memory bounded (< ~12 MB)
+        guard size <= 2_000_000 else { return }
+        documentCache[path] = CachedDocument(mtime: mtime, size: size, payload: payload)
+        documentCacheOrder.removeAll { $0 == path }
+        documentCacheOrder.append(path)
+        while documentCacheOrder.count > maxCachedDocuments {
+            let evicted = documentCacheOrder.removeFirst()
+            documentCache.removeValue(forKey: evicted)
+        }
+    }
+
     private func loadCurrentFileContent(preserveScroll: Bool) {
         fileLoadTask?.cancel()
         guard let file = currentFile else { return }
         let url = file.url
+        let path = url.standardizedFileURL.path
         let lang = file.language
 
+        // Instant synchronous LRU cache hit when switching back to a recently read file
+        if !preserveScroll, let cached = documentCache[path],
+           let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           let mdate = attrs[.modificationDate] as? Date,
+           size == cached.size && abs(mdate.timeIntervalSince1970 - cached.mtime) < 0.001 {
+            self.isBinaryFile = false
+            self.loadError = nil
+            self.documentPayload = cached.payload
+            self.lineCount = cached.payload.lineIndex.lineCount
+            self.documentVersion += 1
+            return
+        }
+
         fileLoadTask = Task {
-            let result: (payload: DocumentPayload, isBinary: Bool, error: String?) = await Task.detached(priority: .userInitiated) {
+            let result: (payload: DocumentPayload, isBinary: Bool, error: String?, mtime: TimeInterval, size: Int64) = await Task.detached(priority: .userInitiated) {
                 do {
-                    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                    let attrs = try FileManager.default.attributesOfItem(atPath: path)
                     let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                     if size > 15_000_000 {
-                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 15 MB reader limit.")
+                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 15 MB reader limit.", mtime, size)
                     }
                     let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                     if FileInfo.isProbablyBinary(data) {
-                        return (.empty, true, nil)
+                        return (.empty, true, nil, mtime, size)
                     }
                     let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
                     let lineIndex = LineIndex(text: text)
@@ -482,17 +524,20 @@ final class AppState {
                     let states = (lang != .plain && !utf16.isEmpty)
                         ? SyntaxHighlighter.computeChunkStates(utf16: utf16, lineIndex: lineIndex, language: lang, chunkSize: 200)
                         : []
-                    let payload = DocumentPayload(text: text, lineIndex: lineIndex, utf16Units: utf16, chunkStates: states)
-                    return (payload, false, nil)
+                    let payload = DocumentPayload(fileURL: url, text: text, lineIndex: lineIndex, utf16Units: utf16, chunkStates: states)
+                    return (payload, false, nil, mtime, size)
                 } catch {
-                    return (.empty, false, error.localizedDescription)
+                    return (.empty, false, error.localizedDescription, 0, 0)
                 }
             }.value
 
             guard !Task.isCancelled else { return }
             self.isBinaryFile = result.isBinary
             self.loadError = result.error
-            if !preserveScroll || self.documentPayload.text != result.payload.text {
+            if !result.isBinary && result.error == nil {
+                self.cacheStore(path: path, mtime: result.mtime, size: result.size, payload: result.payload)
+            }
+            if !preserveScroll || self.documentPayload.fileURL != result.payload.fileURL || self.documentPayload.text != result.payload.text {
                 self.documentPayload = result.payload
                 self.lineCount = result.payload.lineIndex.lineCount
                 self.documentVersion += 1

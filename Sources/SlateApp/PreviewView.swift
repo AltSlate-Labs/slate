@@ -34,11 +34,15 @@ struct PreviewView: NSViewRepresentable {
             webView: webView,
             file: file,
             workspaceRoot: workspaceRoot,
-            markdownText: payload.text,
+            payload: payload,
             documentVersion: documentVersion,
             appearance: appearance,
             fontSize: fontSize
         )
+    }
+
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelPending()
     }
 
     @MainActor
@@ -52,58 +56,74 @@ struct PreviewView: NSViewRepresentable {
         private var lastAppearance: AppearanceMode?
         private var lastFontSize: CGFloat = 0
         private var pendingRestoreScrollY: Double?
+        private var renderTask: Task<Void, Never>?
 
         init(onOpenLocalFile: @escaping (URL) -> Void) {
             self.onOpenLocalFile = onOpenLocalFile
+        }
+
+        func cancelPending() {
+            renderTask?.cancel()
+            renderTask = nil
         }
 
         func update(
             webView: WKWebView,
             file: FileInfo,
             workspaceRoot: URL?,
-            markdownText: String,
+            payload: DocumentPayload,
             documentVersion: Int,
             appearance: AppearanceMode,
             fontSize: CGFloat
         ) {
+            guard file.supportsPreview else { return }
+
             let fileChanged = (file.url != lastFileURL)
             let contentChanged = fileChanged || (documentVersion != lastVersion)
             let appearanceChanged = (appearance != lastAppearance)
             let fontChanged = abs(fontSize - lastFontSize) > 0.01
 
-            // Sync WebKit prefers-color-scheme for native HTML previews too
             webView.appearance = NSAppearance(named: appearance == .night ? .darkAqua : .aqua)
 
             if file.previewKind == .markdown {
+                // Wait until async file loader delivers this file's payload (avoids empty-flash race)
+                guard payload.fileURL == file.url else { return }
+
                 if contentChanged {
                     let shouldPreserveScroll = !fileChanged && lastFileURL != nil
-                    let html = MarkdownRenderer.renderDocument(
-                        markdown: markdownText,
-                        title: file.url.lastPathComponent,
-                        mode: appearance,
-                        fontSize: Double(fontSize + 1.5),
-                        baseURLString: "slate-md://asset/"
-                    )
-                    schemeHandler.update(renderedHTML: html, baseDirectory: file.url.deletingLastPathComponent())
+                    let mdText = payload.text
+                    let title = file.url.lastPathComponent
+                    let baseDir = file.url.deletingLastPathComponent()
+                    let docVer = documentVersion
+                    let targetFont = Double(fontSize + 1.5)
 
                     lastFileURL = file.url
                     lastVersion = documentVersion
                     lastAppearance = appearance
                     lastFontSize = fontSize
 
-                    let loadDoc = { [weak webView] in
-                        let url = URL(string: "slate-md://doc/preview?v=\(documentVersion)")!
-                        webView?.load(URLRequest(url: url))
-                    }
+                    renderTask?.cancel()
+                    renderTask = Task { [weak self, weak webView] in
+                        let html = await Task.detached(priority: .userInitiated) {
+                            MarkdownRenderer.renderDocument(
+                                markdown: mdText,
+                                title: title,
+                                mode: appearance,
+                                fontSize: targetFont,
+                                baseURLString: "slate-md://asset/"
+                            )
+                        }.value
+                        guard !Task.isCancelled, let self, let webView else { return }
 
-                    if shouldPreserveScroll {
-                        webView.evaluateJavaScript("window.scrollY || 0") { [weak self] val, _ in
-                            self?.pendingRestoreScrollY = val as? Double
-                            loadDoc()
+                        self.schemeHandler.update(renderedHTML: html, baseDirectory: baseDir)
+                        if shouldPreserveScroll {
+                            let val = try? await webView.evaluateJavaScript("window.scrollY || 0")
+                            self.pendingRestoreScrollY = val as? Double
+                        } else {
+                            self.pendingRestoreScrollY = nil
                         }
-                    } else {
-                        pendingRestoreScrollY = nil
-                        loadDoc()
+                        let url = URL(string: "slate-md://doc/preview?v=\(docVer)")!
+                        _ = webView.load(URLRequest(url: url))
                     }
                 } else {
                     if appearanceChanged {
@@ -150,8 +170,6 @@ struct PreviewView: NSViewRepresentable {
             return fileURL.deletingLastPathComponent()
         }
 
-        // MARK: - WKNavigationDelegate
-
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             if let y = pendingRestoreScrollY, y > 0 {
                 pendingRestoreScrollY = nil
@@ -193,8 +211,6 @@ struct PreviewView: NSViewRepresentable {
             decisionHandler(.allow)
         }
 
-        // MARK: - WKScriptMessageHandler
-
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "slateCopy", let text = message.body as? String {
                 let pb = NSPasteboard.general
@@ -205,8 +221,6 @@ struct PreviewView: NSViewRepresentable {
     }
 }
 
-/// Serves rendered Markdown HTML and relative local assets (images, SVGs) directly from disk
-/// with zero temporary files written.
 @MainActor
 final class SlateMarkdownSchemeHandler: NSObject, WKURLSchemeHandler {
     private var renderedHTML: String = ""

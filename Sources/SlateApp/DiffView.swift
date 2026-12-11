@@ -229,17 +229,22 @@ private struct DiffTableView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = palette.canvas.nsColor
 
-        let table = CopyableDiffTableView()
+        let table = CopyableDiffTableView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
         table.headerView = nil
         table.intercellSpacing = .zero
         table.selectionHighlightStyle = .none
         table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
         table.usesAlternatingRowBackgroundColors = false
+        table.focusRingType = .none
         table.backgroundColor = palette.canvas.nsColor
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.autoresizingMask = [.width]
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("diff"))
+        column.width = 900
+        column.minWidth = 200
+        column.maxWidth = 100_000
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
 
@@ -279,6 +284,7 @@ private struct DiffTableView: NSViewRepresentable {
         private var fontSize: CGFloat = 13.5
         private var lastJumpTrigger: Int = 0
         private var currentHunkCursor: Int = -1
+        private let renderCache = DiffRenderCache()
 
         private var rowHeight: CGFloat {
             ceil(fontSize * 1.56)
@@ -313,6 +319,7 @@ private struct DiffTableView: NSViewRepresentable {
                 scrollView.backgroundColor = palette.canvas.nsColor
                 tableView.backgroundColor = palette.canvas.nsColor
                 if needsReload {
+                    renderCache.reset(language: language, palette: palette, fontSize: fontSize)
                     tableView.rowHeight = rowHeight
                     tableView.reloadData()
                 }
@@ -394,17 +401,17 @@ private struct DiffTableView: NSViewRepresentable {
 
             if layout == .unified {
                 cell.configureUnified(
+                    rowIndex: row,
                     row: document.unifiedRows[row],
-                    language: language,
                     palette: palette,
-                    fontSize: fontSize
+                    renderCache: renderCache
                 )
             } else {
                 cell.configureSplit(
+                    rowIndex: row,
                     row: document.splitRows[row],
-                    language: language,
                     palette: palette,
-                    fontSize: fontSize
+                    renderCache: renderCache
                 )
             }
             return cell
@@ -430,6 +437,16 @@ private struct DiffTableView: NSViewRepresentable {
 private final class CopyableDiffTableView: NSTableView {
     var onCopySelected: (() -> Void)?
 
+    override func layout() {
+        super.layout()
+        if let col = tableColumns.first {
+            let targetWidth = max(200, enclosingScrollView?.contentSize.width ?? bounds.width)
+            if abs(col.width - targetWidth) > 0.5 {
+                col.width = targetWidth
+            }
+        }
+    }
+
     @objc func copy(_ sender: Any?) {
         onCopySelected?()
     }
@@ -442,6 +459,99 @@ private final class CopyableDiffTableView: NSTableView {
     }
 }
 
+/// Caches syntax-highlighted & intraline-emphasized `NSAttributedString`s for diff rows
+/// so scrolling through huge diffs does zero re-tokenization per frame.
+@MainActor
+private final class DiffRenderCache {
+    var language: Language = .plain
+    var palette: SlatePalette = .day
+    var fontSize: CGFloat = 13.5
+    var codeFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    var numFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    var numAttrs: [NSAttributedString.Key: Any] = [:]
+    var hunkAttrs: [NSAttributedString.Key: Any] = [:]
+    private var tokenColors: [TokenKind: NSColor] = [:]
+    private var lineCache: [Int: NSAttributedString] = [:]
+    private let maxCachedLines = 600
+
+    private let rightPara: NSMutableParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .right
+        return p
+    }()
+
+    func reset(language: Language, palette: SlatePalette, fontSize: CGFloat) {
+        self.language = language
+        self.palette = palette
+        self.fontSize = fontSize
+        self.codeFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        self.numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
+        self.numAttrs = [
+            .font: numFont,
+            .foregroundColor: palette.gutterText.nsColor,
+            .paragraphStyle: rightPara
+        ]
+        self.hunkAttrs = [
+            .font: numFont,
+            .foregroundColor: palette.diffHunkText.nsColor
+        ]
+        self.tokenColors = [
+            .keyword: palette.synKeyword.nsColor,
+            .type: palette.synType.nsColor,
+            .string: palette.synString.nsColor,
+            .number: palette.synNumber.nsColor,
+            .comment: palette.synComment.nsColor,
+            .function: palette.synFunction.nsColor,
+            .property: palette.synProperty.nsColor,
+            .tag: palette.synTag.nsColor,
+            .attribute: palette.synAttribute.nsColor,
+            .heading: palette.synHeading.nsColor,
+            .punctuation: palette.synPunctuation.nsColor
+        ]
+        self.lineCache.removeAll(keepingCapacity: true)
+    }
+
+    func attributedLine(for line: DiffLine, cacheKey: Int) -> NSAttributedString {
+        if let hit = lineCache[cacheKey] {
+            return hit
+        }
+        let hasTabs = line.text.contains("\t")
+        let displayText = hasTabs ? line.text.replacingOccurrences(of: "\t", with: "    ") : line.text
+        let attributed = NSMutableAttributedString(
+            string: displayText,
+            attributes: [
+                .font: codeFont,
+                .foregroundColor: palette.ink.nsColor
+            ]
+        )
+
+        if language != .plain && !displayText.isEmpty {
+            var state: LexerState = .normal
+            let tokens = SyntaxHighlighter.tokenizeLine(displayText, language: language, state: &state)
+            let maxLen = attributed.length
+            for tok in tokens where tok.kind != .plain {
+                if let color = tokenColors[tok.kind], tok.location + tok.length <= maxLen {
+                    attributed.addAttribute(.foregroundColor, value: color, range: tok.nsRange)
+                }
+            }
+        }
+
+        if !line.emphasizedRanges.isEmpty && !hasTabs {
+            let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
+            let maxLen = attributed.length
+            for r in line.emphasizedRanges where r.location + r.length <= maxLen {
+                attributed.addAttribute(.backgroundColor, value: wordBg, range: r)
+            }
+        }
+
+        if lineCache.count >= maxCachedLines {
+            lineCache.removeAll(keepingCapacity: true)
+        }
+        lineCache[cacheKey] = attributed
+        return attributed
+    }
+}
+
 /// Ultra-fast direct-drawing diff row (handles both Unified and Split modes with zero AutoLayout overhead).
 private final class DiffRowCellView: NSView {
     enum Content {
@@ -450,33 +560,32 @@ private final class DiffRowCellView: NSView {
         case split(SplitDiffRow)
     }
 
+    private var rowIndex: Int = 0
     private var content: Content = .none
-    private var language: Language = .plain
     private var palette: SlatePalette = .day
-    private var fontSize: CGFloat = 13.5
+    private weak var renderCache: DiffRenderCache?
     var isRowSelected: Bool = false
 
     override var isFlipped: Bool { true }
 
-    func configureUnified(row: UnifiedDiffRow, language: Language, palette: SlatePalette, fontSize: CGFloat) {
+    func configureUnified(rowIndex: Int, row: UnifiedDiffRow, palette: SlatePalette, renderCache: DiffRenderCache) {
+        self.rowIndex = rowIndex
         self.content = .unified(row)
-        self.language = language
         self.palette = palette
-        self.fontSize = fontSize
+        self.renderCache = renderCache
         needsDisplay = true
     }
 
-    func configureSplit(row: SplitDiffRow, language: Language, palette: SlatePalette, fontSize: CGFloat) {
+    func configureSplit(rowIndex: Int, row: SplitDiffRow, palette: SlatePalette, renderCache: DiffRenderCache) {
+        self.rowIndex = rowIndex
         self.content = .split(row)
-        self.language = language
         self.palette = palette
-        self.fontSize = fontSize
+        self.renderCache = renderCache
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let codeFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
+        guard let cache = renderCache else { return }
 
         switch content {
         case .none:
@@ -485,23 +594,23 @@ private final class DiffRowCellView: NSView {
         case .unified(let row):
             switch row {
             case .hunkHeader(let text, _):
-                drawHunkHeader(text, font: numFont)
+                drawHunkHeader(text, cache: cache)
             case .line(let line):
-                drawUnifiedLine(line, codeFont: codeFont, numFont: numFont)
+                drawUnifiedLine(line, cache: cache)
             }
 
         case .split(let row):
             switch row {
             case .hunkHeader(let text, _):
-                drawHunkHeader(text, font: numFont)
+                drawHunkHeader(text, cache: cache)
             case .pair(let left, let right):
                 let midX = floor(bounds.width * 0.5)
                 let leftRect = NSRect(x: 0, y: 0, width: midX, height: bounds.height)
                 let rightRect = NSRect(x: midX + 1, y: 0, width: max(0, bounds.width - midX - 1), height: bounds.height)
-                drawSplitHalf(left, in: leftRect, isLeft: true, codeFont: codeFont, numFont: numFont)
+                drawSplitHalf(left, in: leftRect, isLeft: true, cache: cache)
                 palette.border.nsColor.setFill()
                 NSRect(x: midX, y: 0, width: 1, height: bounds.height).fill()
-                drawSplitHalf(right, in: rightRect, isLeft: false, codeFont: codeFont, numFont: numFont)
+                drawSplitHalf(right, in: rightRect, isLeft: false, cache: cache)
             }
         }
 
@@ -511,22 +620,18 @@ private final class DiffRowCellView: NSView {
         }
     }
 
-    private func drawHunkHeader(_ text: String, font: NSFont) {
+    private func drawHunkHeader(_ text: String, cache: DiffRenderCache) {
         palette.diffHunkBg.nsColor.setFill()
         bounds.fill()
         palette.subtleBorder.nsColor.setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 0.5).fill()
         NSRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5).fill()
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: palette.diffHunkText.nsColor
-        ]
-        let y = (bounds.height - font.pointSize - 2) * 0.5
-        (text as NSString).draw(at: NSPoint(x: 14, y: y), withAttributes: attrs)
+        let y = (bounds.height - cache.numFont.pointSize - 2) * 0.5
+        (text as NSString).draw(at: NSPoint(x: 14, y: y), withAttributes: cache.hunkAttrs)
     }
 
-    private func drawUnifiedLine(_ line: DiffLine, codeFont: NSFont, numFont: NSFont) {
+    private func drawUnifiedLine(_ line: DiffLine, cache: DiffRenderCache) {
         let bgColor = backgroundColor(for: line.kind)
         bgColor.setFill()
         bounds.fill()
@@ -535,42 +640,33 @@ private final class DiffRowCellView: NSView {
         let signColW: CGFloat = 22
         let gutterW = numColW * 2 + 8
 
-        // Gutter divider
         palette.subtleBorder.nsColor.setFill()
         NSRect(x: gutterW, y: 0, width: 1, height: bounds.height).fill()
 
-        let para = NSMutableParagraphStyle()
-        para.alignment = .right
-        let numAttrs: [NSAttributedString.Key: Any] = [
-            .font: numFont,
-            .foregroundColor: palette.gutterText.nsColor,
-            .paragraphStyle: para
-        ]
-        let numY = (bounds.height - numFont.pointSize - 2) * 0.5
+        let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
         if let oldN = line.oldLine {
-            ("\(oldN)" as NSString).draw(in: NSRect(x: 4, y: numY, width: numColW - 6, height: bounds.height), withAttributes: numAttrs)
+            ("\(oldN)" as NSString).draw(in: NSRect(x: 4, y: numY, width: numColW - 6, height: bounds.height), withAttributes: cache.numAttrs)
         }
         if let newN = line.newLine {
-            ("\(newN)" as NSString).draw(in: NSRect(x: numColW, y: numY, width: numColW - 4, height: bounds.height), withAttributes: numAttrs)
+            ("\(newN)" as NSString).draw(in: NSRect(x: numColW, y: numY, width: numColW - 4, height: bounds.height), withAttributes: cache.numAttrs)
         }
 
-        // Sign +/-
         let sign: String = line.kind == .added ? "+" : (line.kind == .removed ? "-" : " ")
         let signColor: NSColor = line.kind == .added ? palette.diffAddedText.nsColor
             : (line.kind == .removed ? palette.diffRemovedText.nsColor : palette.gutterText.nsColor)
-        let codeY = (bounds.height - codeFont.pointSize - 3) * 0.5
+        let codeY = (bounds.height - cache.codeFont.pointSize - 3) * 0.5
         (sign as NSString).draw(
             at: NSPoint(x: gutterW + 7, y: codeY),
-            withAttributes: [.font: codeFont, .foregroundColor: signColor]
+            withAttributes: [.font: cache.codeFont, .foregroundColor: signColor]
         )
 
-        // Syntax + intraline highlighted code
         let codeX = gutterW + signColW + 4
         let codeRect = NSRect(x: codeX, y: codeY, width: max(10, bounds.width - codeX - 12), height: bounds.height)
-        drawCodeText(line, in: codeRect, font: codeFont)
+        let attributed = cache.attributedLine(for: line, cacheKey: rowIndex &* 2)
+        attributed.draw(with: codeRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
-    private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, codeFont: NSFont, numFont: NSFont) {
+    private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, cache: DiffRenderCache) {
         guard let line else {
             palette.sidebar.nsColor.withAlphaComponent(0.45).setFill()
             rect.fill()
@@ -582,17 +678,10 @@ private final class DiffRowCellView: NSView {
         rect.fill()
 
         let numW: CGFloat = 44
-        let para = NSMutableParagraphStyle()
-        para.alignment = .right
-        let numAttrs: [NSAttributedString.Key: Any] = [
-            .font: numFont,
-            .foregroundColor: palette.gutterText.nsColor,
-            .paragraphStyle: para
-        ]
-        let numY = (rect.height - numFont.pointSize - 2) * 0.5
+        let numY = (rect.height - cache.numFont.pointSize - 2) * 0.5
         let numVal = isLeft ? line.oldLine : line.newLine
         if let n = numVal {
-            ("\(n)" as NSString).draw(in: NSRect(x: rect.minX + 2, y: numY, width: numW - 8, height: rect.height), withAttributes: numAttrs)
+            ("\(n)" as NSString).draw(in: NSRect(x: rect.minX + 2, y: numY, width: numW - 8, height: rect.height), withAttributes: cache.numAttrs)
         }
 
         palette.subtleBorder.nsColor.setFill()
@@ -601,49 +690,16 @@ private final class DiffRowCellView: NSView {
         let sign: String = line.kind == .added ? "+" : (line.kind == .removed ? "-" : " ")
         let signColor: NSColor = line.kind == .added ? palette.diffAddedText.nsColor
             : (line.kind == .removed ? palette.diffRemovedText.nsColor : palette.gutterText.nsColor)
-        let codeY = (rect.height - codeFont.pointSize - 3) * 0.5
+        let codeY = (rect.height - cache.codeFont.pointSize - 3) * 0.5
         (sign as NSString).draw(
             at: NSPoint(x: rect.minX + numW + 6, y: codeY),
-            withAttributes: [.font: codeFont, .foregroundColor: signColor]
+            withAttributes: [.font: cache.codeFont, .foregroundColor: signColor]
         )
 
         let codeX = rect.minX + numW + 20
         let codeRect = NSRect(x: codeX, y: codeY, width: max(10, rect.maxX - codeX - 8), height: rect.height)
-        drawCodeText(line, in: codeRect, font: codeFont)
-    }
-
-    private func drawCodeText(_ line: DiffLine, in rect: NSRect, font: NSFont) {
-        let displayText = line.text.replacingOccurrences(of: "\t", with: "    ")
-        let attributed = NSMutableAttributedString(
-            string: displayText,
-            attributes: [
-                .font: font,
-                .foregroundColor: palette.ink.nsColor
-            ]
-        )
-
-        // Apply lightweight single-line syntax highlighting
-        if language != .plain && !displayText.isEmpty {
-            var state: LexerState = .normal
-            let tokens = SyntaxHighlighter.tokenizeLine(displayText, language: language, state: &state)
-            let maxLen = attributed.length
-            for tok in tokens where tok.kind != .plain {
-                if tok.location + tok.length <= maxLen {
-                    attributed.addAttribute(.foregroundColor, value: palette.nsColor(for: tok.kind), range: tok.nsRange)
-                }
-            }
-        }
-
-        // Apply intraline diff emphasis (when tabs were not expanded or adjusted)
-        if !line.emphasizedRanges.isEmpty && !line.text.contains("\t") {
-            let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
-            let maxLen = attributed.length
-            for r in line.emphasizedRanges where r.location + r.length <= maxLen {
-                attributed.addAttribute(.backgroundColor, value: wordBg, range: r)
-            }
-        }
-
-        attributed.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let attributed = cache.attributedLine(for: line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1))
+        attributed.draw(with: codeRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
     private func backgroundColor(for kind: DiffLineKind) -> NSColor {

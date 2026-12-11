@@ -156,27 +156,28 @@ public enum FileTreeScanner {
 
     /// Flattens expanded tree hierarchy into a linear array for O(1) virtualized table rendering.
     public static func flatten(
-        root: URL,
-        childrenByDir: [URL: [FileNode]],
-        expanded: Set<URL>,
-        loading: Set<URL>
+        rootPath: String,
+        childrenByPath: [String: [FileNode]],
+        expandedPaths: Set<String>,
+        loadingPaths: Set<String>
     ) -> [FlatTreeRow] {
         var rows: [FlatTreeRow] = []
         rows.reserveCapacity(256)
 
-        func walk(dir: URL, depth: Int) {
-            guard let list = childrenByDir[dir] else { return }
+        func walk(path: String, depth: Int) {
+            guard let list = childrenByPath[path] else { return }
             for node in list {
-                let isExp = node.isDirectory && expanded.contains(node.url)
-                let isLoad = node.isDirectory && loading.contains(node.url)
+                let p = node.url.standardizedFileURL.path
+                let isExp = node.isDirectory && expandedPaths.contains(p)
+                let isLoad = node.isDirectory && loadingPaths.contains(p)
                 rows.append(FlatTreeRow(node: node, depth: depth, isExpanded: isExp, isLoading: isLoad))
                 if isExp {
-                    walk(dir: node.url, depth: depth + 1)
+                    walk(path: p, depth: depth + 1)
                 }
             }
         }
 
-        walk(dir: root, depth: 0)
+        walk(path: rootPath, depth: 0)
         return rows
     }
 
