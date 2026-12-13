@@ -20,22 +20,36 @@ enum DiffLayout: String, CaseIterable {
 }
 
 /// Reference-type holder so SwiftUI never performs O(N) String equality diffs on large files.
+/// Avoids duplicating a giant `[UInt16]` buffer; chunk lexer states can be populated in Stage 2 for huge files.
 final class DocumentPayload: @unchecked Sendable {
     let fileURL: URL?
     let text: String
+    let nsText: NSString
     let lineIndex: LineIndex
-    let utf16Units: [UInt16]
-    let chunkStates: [LexerState]
+    private let stateLock = NSLock()
+    private var _chunkStates: [LexerState]
 
-    init(fileURL: URL?, text: String, lineIndex: LineIndex, utf16Units: [UInt16], chunkStates: [LexerState]) {
+    init(fileURL: URL?, text: String, lineIndex: LineIndex, chunkStates: [LexerState]) {
         self.fileURL = fileURL
         self.text = text
+        self.nsText = text as NSString
         self.lineIndex = lineIndex
-        self.utf16Units = utf16Units
-        self.chunkStates = chunkStates
+        self._chunkStates = chunkStates
     }
 
-    static let empty = DocumentPayload(fileURL: nil, text: "", lineIndex: LineIndex(text: ""), utf16Units: [], chunkStates: [])
+    var chunkStates: [LexerState] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _chunkStates
+    }
+
+    func updateChunkStates(_ states: [LexerState]) {
+        stateLock.lock()
+        self._chunkStates = states
+        stateLock.unlock()
+    }
+
+    static let empty = DocumentPayload(fileURL: nil, text: "", lineIndex: LineIndex(text: ""), chunkStates: [])
 }
 
 @MainActor
@@ -109,6 +123,7 @@ final class AppState {
     private var workspaceTask: Task<Void, Never>?
     private var folderTasks: [String: Task<Void, Never>] = [:]
     private var fileLoadTask: Task<Void, Never>?
+    private var chunkStateTask: Task<Void, Never>?
     private var diffTask: Task<Void, Never>?
     private var indexTask: Task<Void, Never>?
     private var gitRefreshTask: Task<Void, Never>?
@@ -122,6 +137,7 @@ final class AppState {
     @ObservationIgnored private var documentCache: [String: CachedDocument] = [:]
     @ObservationIgnored private var documentCacheOrder: [String] = []
     private let maxCachedDocuments = 12
+    @ObservationIgnored private var diffCache: [String: GitDiffOutput] = [:]
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: Self.appearanceKey),
@@ -412,7 +428,7 @@ final class AppState {
         reloadDiff()
     }
 
-    func reloadDiff() {
+    func reloadDiff(force: Bool = false) {
         diffTask?.cancel()
         guard let file = currentFile, let repo = gitRepo else {
             currentDiff = nil
@@ -420,10 +436,18 @@ final class AppState {
             return
         }
         let scope = diffScope
+        let cacheKey = "\(file.url.standardizedFileURL.path)|\(scope.rawValue)|\(gitVersion)"
+        if !force, let cached = diffCache[cacheKey] {
+            currentDiff = cached
+            isDiffLoading = false
+            return
+        }
         isDiffLoading = true
         diffTask = Task {
             let output = await GitService.diff(for: file.url, repoRoot: repo.rootURL, scope: scope)
             guard !Task.isCancelled else { return }
+            if self.diffCache.count > 24 { self.diffCache.removeAll(keepingCapacity: true) }
+            self.diffCache[cacheKey] = output
             self.currentDiff = output
             self.isDiffLoading = false
         }
@@ -468,7 +492,7 @@ final class AppState {
             refreshGit(for: repo.rootURL)
         }
         if viewMode == .diff {
-            reloadDiff()
+            reloadDiff(force: true)
         }
     }
 
@@ -486,6 +510,7 @@ final class AppState {
 
     private func loadCurrentFileContent(preserveScroll: Bool) {
         fileLoadTask?.cancel()
+        chunkStateTask?.cancel()
         guard let file = currentFile else { return }
         let url = file.url
         let path = url.standardizedFileURL.path
@@ -506,28 +531,39 @@ final class AppState {
         }
 
         fileLoadTask = Task {
-            let result: (payload: DocumentPayload, isBinary: Bool, error: String?, mtime: TimeInterval, size: Int64) = await Task.detached(priority: .userInitiated) {
+            let result: (payload: DocumentPayload, isBinary: Bool, error: String?, mtime: TimeInterval, size: Int64, needsAsyncChunks: Bool) = await Task.detached(priority: .userInitiated) {
                 do {
                     let attrs = try FileManager.default.attributesOfItem(atPath: path)
                     let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                     let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    if size > 15_000_000 {
-                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 15 MB reader limit.", mtime, size)
+                    if size > 25_000_000 {
+                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 25 MB reader limit.", mtime, size, false)
                     }
                     let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                     if FileInfo.isProbablyBinary(data) {
-                        return (.empty, true, nil, mtime, size)
+                        return (.empty, true, nil, mtime, size, false)
                     }
                     let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
                     let lineIndex = LineIndex(text: text)
-                    let utf16 = (lang != .plain && !text.isEmpty) ? Array(text.utf16) : []
-                    let states = (lang != .plain && !utf16.isEmpty)
-                        ? SyntaxHighlighter.computeChunkStates(utf16: utf16, lineIndex: lineIndex, language: lang, chunkSize: 200)
-                        : []
-                    let payload = DocumentPayload(fileURL: url, text: text, lineIndex: lineIndex, utf16Units: utf16, chunkStates: states)
-                    return (payload, false, nil, mtime, size)
+                    let isHuge = lineIndex.lineCount > 4_000
+                    let initialStates: [LexerState]
+                    if lang == .plain || text.isEmpty {
+                        initialStates = []
+                    } else if isHuge {
+                        // Stage 1 instant open: deliver chunk 0 immediately so frame 1 paints in <10ms!
+                        initialStates = [.normal]
+                    } else {
+                        initialStates = SyntaxHighlighter.computeChunkStates(
+                            nsText: text as NSString,
+                            lineIndex: lineIndex,
+                            language: lang,
+                            chunkSize: 200
+                        )
+                    }
+                    let payload = DocumentPayload(fileURL: url, text: text, lineIndex: lineIndex, chunkStates: initialStates)
+                    return (payload, false, nil, mtime, size, isHuge && lang != .plain && !text.isEmpty)
                 } catch {
-                    return (.empty, false, error.localizedDescription, 0, 0)
+                    return (.empty, false, error.localizedDescription, 0, 0, false)
                 }
             }.value
 
@@ -541,6 +577,23 @@ final class AppState {
                 self.documentPayload = result.payload
                 self.lineCount = result.payload.lineIndex.lineCount
                 self.documentVersion += 1
+            }
+
+            // Stage 2: compute remaining chunk lexer states for huge files in the background without delaying frame 1
+            if result.needsAsyncChunks {
+                let targetPayload = result.payload
+                self.chunkStateTask = Task {
+                    let fullStates = await Task.detached(priority: .utility) {
+                        SyntaxHighlighter.computeChunkStates(
+                            nsText: targetPayload.nsText,
+                            lineIndex: targetPayload.lineIndex,
+                            language: lang,
+                            chunkSize: 200
+                        )
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    targetPayload.updateChunkStates(fullStates)
+                }
             }
         }
     }

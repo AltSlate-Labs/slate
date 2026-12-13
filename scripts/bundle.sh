@@ -52,6 +52,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <string>public.yaml</string>
         <string>public.xml</string>
         <string>public.folder</string>
+        <string>public.item</string>
       </array>
     </dict>
   </array>

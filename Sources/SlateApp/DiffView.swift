@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SlateCore
 import SwiftUI
 
@@ -220,6 +221,10 @@ private struct DiffTableView: NSViewRepresentable {
         Coordinator()
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 600, height: 400))
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -227,6 +232,7 @@ private struct DiffTableView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
+        scrollView.clipsToBounds = true
         scrollView.backgroundColor = palette.canvas.nsColor
 
         let table = CopyableDiffTableView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
@@ -437,16 +443,6 @@ private struct DiffTableView: NSViewRepresentable {
 private final class CopyableDiffTableView: NSTableView {
     var onCopySelected: (() -> Void)?
 
-    override func layout() {
-        super.layout()
-        if let col = tableColumns.first {
-            let targetWidth = max(200, enclosingScrollView?.contentSize.width ?? bounds.width)
-            if abs(col.width - targetWidth) > 0.5 {
-                col.width = targetWidth
-            }
-        }
-    }
-
     @objc func copy(_ sender: Any?) {
         onCopySelected?()
     }
@@ -468,10 +464,12 @@ private final class DiffRenderCache {
     var fontSize: CGFloat = 13.5
     var codeFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     var numFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    var fontAscent: CGFloat = 11.0
+    var charWidth: CGFloat = 8.1
     var numAttrs: [NSAttributedString.Key: Any] = [:]
     var hunkAttrs: [NSAttributedString.Key: Any] = [:]
     private var tokenColors: [TokenKind: NSColor] = [:]
-    private var lineCache: [Int: NSAttributedString] = [:]
+    private var lineCache: [Int: CTLine] = [:]
     private let maxCachedLines = 600
 
     private let rightPara: NSMutableParagraphStyle = {
@@ -486,6 +484,8 @@ private final class DiffRenderCache {
         self.fontSize = fontSize
         self.codeFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         self.numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
+        self.fontAscent = codeFont.ascender
+        self.charWidth = ("M" as NSString).size(withAttributes: [.font: codeFont]).width
         self.numAttrs = [
             .font: numFont,
             .foregroundColor: palette.gutterText.nsColor,
@@ -511,7 +511,7 @@ private final class DiffRenderCache {
         self.lineCache.removeAll(keepingCapacity: true)
     }
 
-    func attributedLine(for line: DiffLine, cacheKey: Int) -> NSAttributedString {
+    func ctLine(for line: DiffLine, cacheKey: Int) -> CTLine {
         if let hit = lineCache[cacheKey] {
             return hit
         }
@@ -536,19 +536,12 @@ private final class DiffRenderCache {
             }
         }
 
-        if !line.emphasizedRanges.isEmpty && !hasTabs {
-            let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
-            let maxLen = attributed.length
-            for r in line.emphasizedRanges where r.location + r.length <= maxLen {
-                attributed.addAttribute(.backgroundColor, value: wordBg, range: r)
-            }
-        }
-
+        let ct = CTLineCreateWithAttributedString(attributed)
         if lineCache.count >= maxCachedLines {
             lineCache.removeAll(keepingCapacity: true)
         }
-        lineCache[cacheKey] = attributed
-        return attributed
+        lineCache[cacheKey] = ct
+        return ct
     }
 }
 
@@ -661,9 +654,8 @@ private final class DiffRowCellView: NSView {
         )
 
         let codeX = gutterW + signColW + 4
-        let codeRect = NSRect(x: codeX, y: codeY, width: max(10, bounds.width - codeX - 12), height: bounds.height)
-        let attributed = cache.attributedLine(for: line, cacheKey: rowIndex &* 2)
-        attributed.draw(with: codeRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let clipRect = NSRect(x: codeX, y: 0, width: max(10, bounds.width - codeX - 12), height: bounds.height)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2, in: clipRect, cache: cache)
     }
 
     private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, cache: DiffRenderCache) {
@@ -697,9 +689,34 @@ private final class DiffRowCellView: NSView {
         )
 
         let codeX = rect.minX + numW + 20
-        let codeRect = NSRect(x: codeX, y: codeY, width: max(10, rect.maxX - codeX - 8), height: rect.height)
-        let attributed = cache.attributedLine(for: line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1))
-        attributed.draw(with: codeRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let clipRect = NSRect(x: codeX, y: rect.minY, width: max(10, rect.maxX - codeX - 8), height: rect.height)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1), in: clipRect, cache: cache)
+    }
+
+    private func drawCTDiffLine(_ line: DiffLine, cacheKey: Int, in clipRect: NSRect, cache: DiffRenderCache) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.clip(to: clipRect)
+
+        // Draw intraline change pills cleanly behind CTLine glyphs
+        if !line.emphasizedRanges.isEmpty && !line.text.contains("\t") {
+            let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
+            wordBg.setFill()
+            let cw = cache.charWidth
+            for r in line.emphasizedRanges {
+                let x = clipRect.minX + CGFloat(r.location) * cw
+                let w = CGFloat(r.length) * cw
+                let pill = NSRect(x: x, y: clipRect.minY + 1, width: max(3, w), height: clipRect.height - 2)
+                NSBezierPath(roundedRect: pill, xRadius: 2.5, yRadius: 2.5).fill()
+            }
+        }
+
+        let ct = cache.ctLine(for: line, cacheKey: cacheKey)
+        let baselineY = floor(clipRect.minY + (clipRect.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = CGPoint(x: clipRect.minX, y: baselineY)
+        CTLineDraw(ct, ctx)
+        ctx.restoreGState()
     }
 
     private func backgroundColor(for kind: DiffLineKind) -> NSColor {

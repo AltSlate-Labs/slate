@@ -136,6 +136,10 @@ private struct VirtualizedFileTreeView: NSViewRepresentable {
         Coordinator(state: state)
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 232, height: 400))
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -143,6 +147,7 @@ private struct VirtualizedFileTreeView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
+        scrollView.clipsToBounds = true
         scrollView.backgroundColor = palette.sidebar.nsColor
 
         let table = HoverableSidebarTableView(frame: NSRect(x: 0, y: 0, width: 232, height: 400))
@@ -300,6 +305,10 @@ private struct VirtualizedChangesListView: NSViewRepresentable {
         Coordinator(state: state)
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 232, height: 400))
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -307,6 +316,7 @@ private struct VirtualizedChangesListView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
+        scrollView.clipsToBounds = true
         scrollView.backgroundColor = palette.sidebar.nsColor
 
         let table = HoverableSidebarTableView(frame: NSRect(x: 0, y: 0, width: 232, height: 400))
@@ -437,16 +447,6 @@ private final class HoverableSidebarTableView: NSTableView {
     private var tracking: NSTrackingArea?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func layout() {
-        super.layout()
-        if let col = tableColumns.first {
-            let targetWidth = max(100, enclosingScrollView?.contentSize.width ?? bounds.width)
-            if abs(col.width - targetWidth) > 0.5 {
-                col.width = targetWidth
-            }
-        }
-    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)

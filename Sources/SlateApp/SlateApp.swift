@@ -8,12 +8,19 @@ struct SlateApp: App {
     @State private var state = AppState()
 
     var body: some Scene {
-        WindowGroup {
+        Window("Slate", id: "main") {
             MainWindowView(state: state)
                 .frame(minWidth: 720, minHeight: 480)
                 .onAppear {
                     appDelegate.bind(state: state)
-                    openInitialArgumentsIfNeeded()
+                    if ProcessInfo.processInfo.environment["SLATE_VERIFY_OUT"] != nil {
+                        ScenarioVerifier.runIfRequested(state: state)
+                    } else {
+                        openInitialArgumentsIfNeeded()
+                    }
+                }
+                .onOpenURL { url in
+                    state.open(url: url)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -129,7 +136,6 @@ struct SlateApp: App {
             return
         }
 
-        // Check CLI arguments (skipping executable path and macOS -psn / Apple flags)
         let args = Array(CommandLine.arguments.dropFirst())
         let cwd = FileManager.default.currentDirectoryPath
         for arg in args {
@@ -173,6 +179,7 @@ final class SlateAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let first = urls.first else { return }
+        NSApp.activate(ignoringOtherApps: true)
         if let state {
             state.open(url: first)
         } else {

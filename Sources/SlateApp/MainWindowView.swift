@@ -18,11 +18,13 @@ struct MainWindowView: View {
                     if state.sidebarVisible {
                         SidebarView(state: state)
                             .frame(width: 232)
+                            .clipped()
                         Rectangle().fill(p.border.color).frame(width: 0.75)
                     }
 
                     readerCanvas
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                 }
             }
             .background(p.canvas.color)

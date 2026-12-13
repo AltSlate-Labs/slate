@@ -17,6 +17,10 @@ struct PreviewView: NSViewRepresentable {
         Coordinator(onOpenLocalFile: onOpenLocalFile)
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WKWebView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 600, height: 400))
+    }
+
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: "slate-md")
@@ -24,6 +28,7 @@ struct PreviewView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.clipsToBounds = true
         webView.setValue(false, forKey: "drawsBackground")
         context.coordinator.webView = webView
         return webView
@@ -143,9 +148,10 @@ struct PreviewView: NSViewRepresentable {
                     lastAppearance = appearance
                     lastFontSize = fontSize
 
-                    let readRoot = accessRoot(for: file.url, workspaceRoot: workspaceRoot)
+                    let resolvedFile = file.url.standardizedFileURL.resolvingSymlinksInPath()
+                    let readRoot = accessRoot(for: resolvedFile, workspaceRoot: workspaceRoot)
                     let loadHTML: () -> Void = { [weak webView] in
-                        _ = webView?.loadFileURL(file.url, allowingReadAccessTo: readRoot)
+                        _ = webView?.loadFileURL(resolvedFile, allowingReadAccessTo: readRoot)
                     }
                     if shouldPreserveScroll {
                         webView.evaluateJavaScript("window.scrollY || 0") { [weak self] val, _ in
@@ -162,12 +168,12 @@ struct PreviewView: NSViewRepresentable {
             }
         }
 
-        private func accessRoot(for fileURL: URL, workspaceRoot: URL?) -> URL {
-            if let root = workspaceRoot,
-               fileURL.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") {
-                return root.standardizedFileURL
+        private func accessRoot(for resolvedFileURL: URL, workspaceRoot: URL?) -> URL {
+            if let root = workspaceRoot?.standardizedFileURL.resolvingSymlinksInPath(),
+               resolvedFileURL.path.hasPrefix(root.path + "/") {
+                return root
             }
-            return fileURL.deletingLastPathComponent()
+            return resolvedFileURL.deletingLastPathComponent()
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

@@ -15,9 +15,9 @@ set -euo pipefail
 TARGET="${1:-.}"
 if [[ -e "$TARGET" ]]; then
   ABS="$(cd "$(dirname "$TARGET")" && pwd)/$(basename "$TARGET")"
-  open -na /Applications/Slate.app --args "$ABS"
+  open -a /Applications/Slate.app "$ABS"
 else
-  open -na /Applications/Slate.app
+  open -a /Applications/Slate.app
 fi
 CLI
 chmod +x "$BIN_DIR/slate"

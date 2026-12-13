@@ -210,18 +210,20 @@ struct SlateCoreTests {
 
         let t0 = CFAbsoluteTimeGetCurrent()
         let lineIndex = LineIndex(text: bigDoc)
-        let utf16 = Array(bigDoc.utf16)
-        let states = SyntaxHighlighter.computeChunkStates(utf16: utf16, lineIndex: lineIndex, language: .swift, chunkSize: 200)
-        // Highlight first visible 200 lines
+        let nsDoc = bigDoc as NSString
+        let states = SyntaxHighlighter.computeChunkStates(nsText: nsDoc, lineIndex: lineIndex, language: .swift, chunkSize: 200)
+        // Highlight first visible 200 lines using reusable scratch buffer
         var st = states[0]
+        var scratch = [UInt16](repeating: 0, count: 2048)
         var tokenCount = 0
         for line in 0..<200 {
             let r = lineIndex.utf16Range(forLine: line)
-            tokenCount += SyntaxHighlighter.tokenizeUTF16Slice(utf16, range: r.location..<(r.location + r.length), language: .swift, state: &st).count
+            tokenCount += SyntaxHighlighter.tokenizeNSStringRange(nsDoc, range: r, language: .swift, state: &st, scratch: &scratch).count
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - t0
 
         #expect(lineIndex.lineCount == 50_001)
+        #expect(lineIndex.maxLineLength == sampleLine.count - 1)
         #expect(states.count == 251)
         #expect(tokenCount > 1000)
         #expect(elapsed < 1.0)
