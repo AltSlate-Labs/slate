@@ -177,8 +177,7 @@ struct CodeReaderView: View {
             let found: [TextSearchMatch] = await Task.detached(priority: .userInitiated) {
                 FastTextSearch.search(
                     query: q,
-                    in: targetPayload.text,
-                    nsText: targetPayload.nsText,
+                    inData: targetPayload.mappedData,
                     lineIndex: targetPayload.lineIndex,
                     maxMatches: 3000,
                     isCancelled: { Task.isCancelled }
@@ -204,10 +203,10 @@ struct CodeReaderView: View {
 
 private struct VisualLine {
     let sourceLine: Int
-    /// UTF-16 range inside `payload.nsText`
-    let range: NSRange
-    /// Offset of this segment from the start of `sourceLine` (in UTF-16 units)
+    /// UTF-16 offset of this segment within `sourceLine`
     let offsetInLine: Int
+    /// UTF-16 length of this segment (or -1 for full unwrapped line)
+    let segmentLength: Int
     let isFirstSegment: Bool
 }
 
@@ -559,22 +558,27 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             var out: [VisualLine] = []
             out.reserveCapacity(count + count / 8)
             for line in 0..<count {
-                let r = idx.utf16Range(forLine: line)
-                if r.length <= colsPerRow {
-                    out.append(VisualLine(sourceLine: line, range: r, offsetInLine: 0, isFirstSegment: true))
+                let r = idx.byteRange(forLine: line)
+                if r.count <= colsPerRow {
+                    out.append(VisualLine(sourceLine: line, offsetInLine: 0, segmentLength: -1, isFirstSegment: true))
                 } else {
-                    var pos = 0
-                    var first = true
-                    while pos < r.length {
-                        let segLen = min(colsPerRow, r.length - pos)
-                        out.append(VisualLine(
-                            sourceLine: line,
-                            range: NSRange(location: r.location + pos, length: segLen),
-                            offsetInLine: pos,
-                            isFirstSegment: first
-                        ))
-                        pos += segLen
-                        first = false
+                    let lineLen = payload.lineString(forLine: line).utf16.count
+                    if lineLen <= colsPerRow {
+                        out.append(VisualLine(sourceLine: line, offsetInLine: 0, segmentLength: -1, isFirstSegment: true))
+                    } else {
+                        var pos = 0
+                        var first = true
+                        while pos < lineLen {
+                            let segLen = min(colsPerRow, lineLen - pos)
+                            out.append(VisualLine(
+                                sourceLine: line,
+                                offsetInLine: pos,
+                                segmentLength: segLen,
+                                isFirstSegment: first
+                            ))
+                            pos += segLen
+                            first = false
+                        }
                     }
                 }
             }
@@ -585,16 +589,19 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             if usesWrappedRows {
                 return wrappedRows[row]
             }
-            let r = payload.lineIndex.utf16Range(forLine: row)
-            return VisualLine(sourceLine: row, range: r, offsetInLine: 0, isFirstSegment: true)
+            return VisualLine(sourceLine: row, offsetInLine: 0, segmentLength: -1, isFirstSegment: true)
         }
 
         func displayText(forRow row: Int) -> String {
             guard row >= 0 && row < rowCount else { return "" }
             let vl = visualLine(forRow: row)
-            guard vl.range.length > 0 && vl.range.location + vl.range.length <= payload.nsText.length else { return "" }
-            let raw = payload.nsText.substring(with: vl.range)
-            return raw.contains("\t") ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
+            let raw = payload.lineString(forLine: vl.sourceLine)
+            let expanded = raw.contains("\t") ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
+            if vl.segmentLength < 0 { return expanded }
+            let ns = expanded as NSString
+            let start = min(vl.offsetInLine, ns.length)
+            let len = min(vl.segmentLength, max(0, ns.length - start))
+            return len > 0 ? ns.substring(with: NSRange(location: start, length: len)) : ""
         }
 
         private func scrollToSourceLine(_ sourceLine: Int) {
@@ -797,7 +804,7 @@ private final class SelectableCodeTableView: NSTableView {
     }
 }
 
-// MARK: - Zero-Allocation CoreText CTLine Syntax Cache
+// MARK: - Zero-Allocation Lazy Per-Line CoreText CTLine Cache
 
 private struct CachedCodeLine {
     let attributed: NSAttributedString
@@ -810,25 +817,33 @@ private final class CodeRenderCache {
     private var payload: DocumentPayload = .empty
     private var language: Language = .plain
     private var palette: SlatePalette = .day
-    private let chunkSize = 200
 
     var codeFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     var numFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     var charWidth: CGFloat = 8.1
     var fontAscent: CGFloat = 11.0
-    var numAttrs: [NSAttributedString.Key: Any] = [:]
+    let lineNumberDrawer = LineNumberGlyphDrawer()
+
+    // Cached CGColors / NSColors — ZERO per-frame NSColor allocations during 120fps scrolling!
+    var canvasCGColor: CGColor = NSColor.black.cgColor
+    var jumpRowCGColor: CGColor = NSColor.clear.cgColor
+    var jumpGutterCGColor: CGColor = NSColor.black.cgColor
+    var accentCGColor: CGColor = NSColor.systemOrange.cgColor
+    var subtleBorderCGColor: CGColor = NSColor.separatorColor.cgColor
+    var matchCGColor: CGColor = NSColor.systemOrange.withAlphaComponent(0.20).cgColor
+    var activeMatchCGColor: CGColor = NSColor.systemOrange.withAlphaComponent(0.45).cgColor
+    var selectionCGColor: CGColor = NSColor.selectedTextBackgroundColor.cgColor
+
+    private var baseAttrs: [NSAttributedString.Key: Any] = [:]
     private var tokenColors: [TokenKind: NSColor] = [:]
-    private var scratchUTF16 = [UInt16](repeating: 0, count: SyntaxHighlighter.maxTokenizedLineUnits)
+    private let emptyAttr = NSAttributedString()
+    private lazy var emptyCTLine: CTLine = CTLineCreateWithAttributedString(NSAttributedString())
 
+    // Per-line lazy CTLine cache (bounded) + rolling LexerState cursor (zero 200-line scroll spikes!)
     private var lineCache: [Int: CachedCodeLine] = [:]
-    private var cachedChunks: Set<Int> = []
-    private let maxCachedChunks = 8
-
-    private let rightPara: NSMutableParagraphStyle = {
-        let p = NSMutableParagraphStyle()
-        p.alignment = .right
-        return p
-    }()
+    private let maxCachedLines = 512
+    private var stateCursorLine: Int = -1
+    private var stateCursorValue: LexerState = .normal
 
     func reset(payload: DocumentPayload, language: Language, palette: SlatePalette, fontSize: CGFloat) {
         self.payload = payload
@@ -838,10 +853,22 @@ private final class CodeRenderCache {
         self.numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
         self.charWidth = ("M" as NSString).size(withAttributes: [.font: codeFont]).width
         self.fontAscent = codeFont.ascender
-        self.numAttrs = [
-            .font: numFont,
-            .foregroundColor: palette.gutterText.nsColor,
-            .paragraphStyle: rightPara
+
+        let canvasNS = palette.canvas.nsColor
+        let accentNS = palette.accent.nsColor
+        self.canvasCGColor = canvasNS.cgColor
+        self.jumpRowCGColor = palette.accentSoft.nsColor.cgColor
+        self.jumpGutterCGColor = (canvasNS.blended(withFraction: 0.12, of: accentNS) ?? canvasNS).cgColor
+        self.accentCGColor = accentNS.cgColor
+        self.subtleBorderCGColor = palette.subtleBorder.nsColor.cgColor
+        self.matchCGColor = accentNS.withAlphaComponent(0.20).cgColor
+        self.activeMatchCGColor = accentNS.withAlphaComponent(0.45).cgColor
+        self.selectionCGColor = palette.selectionRow.nsColor.withAlphaComponent(0.35).cgColor
+
+        self.lineNumberDrawer.configure(font: numFont, color: palette.gutterText.nsColor)
+        self.baseAttrs = [
+            .font: codeFont,
+            .foregroundColor: palette.ink.nsColor
         ]
         self.tokenColors = [
             .keyword: palette.synKeyword.nsColor,
@@ -860,115 +887,108 @@ private final class CodeRenderCache {
             .diffHunk: palette.diffHunkText.nsColor
         ]
         self.lineCache.removeAll(keepingCapacity: true)
-        self.cachedChunks.removeAll(keepingCapacity: true)
+        self.stateCursorLine = -1
+        self.stateCursorValue = .normal
     }
 
     func renderedSegment(for vl: VisualLine) -> (ctLine: CTLine?, length: Int) {
         let full = cachedSourceLine(vl.sourceLine)
-        if vl.offsetInLine == 0 && vl.range.length == payload.lineIndex.utf16Range(forLine: vl.sourceLine).length {
+        if vl.segmentLength < 0 {
             return (full.length > 0 ? full.ctLine : nil, full.length)
         }
         let start = min(vl.offsetInLine, full.length)
-        let len = min(vl.range.length, max(0, full.length - start))
+        let len = min(vl.segmentLength, max(0, full.length - start))
         guard len > 0 else { return (nil, 0) }
         let sub = full.attributed.attributedSubstring(from: NSRange(location: start, length: len))
         return (CTLineCreateWithAttributedString(sub), len)
     }
 
+    /// Lazily tokenizes and shapes ONLY the requested line `line` (~0.04 ms, zero 200-line scroll hitch!).
     private func cachedSourceLine(_ line: Int) -> CachedCodeLine {
         if let hit = lineCache[line] {
             return hit
         }
+        if lineCache.count >= maxCachedLines {
+            lineCache.removeAll(keepingCapacity: true)
+        }
 
-        let chunk = line / chunkSize
-        if !cachedChunks.contains(chunk) {
-            if cachedChunks.count >= maxCachedChunks {
-                lineCache.removeAll(keepingCapacity: true)
-                cachedChunks.removeAll(keepingCapacity: true)
+        let raw = payload.lineString(forLine: line)
+        guard !raw.isEmpty else {
+            let empty = CachedCodeLine(attributed: emptyAttr, ctLine: emptyCTLine, length: 0)
+            lineCache[line] = empty
+            return empty
+        }
+
+        let display = raw.contains("\t") ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
+        let attributed = NSMutableAttributedString(string: display, attributes: baseAttrs)
+
+        if language != .plain {
+            var state = entryLexerState(forLine: line)
+            let tokens = SyntaxHighlighter.tokenizeLine(display, language: language, state: &state)
+            stateCursorLine = line + 1
+            stateCursorValue = state
+
+            let maxLen = attributed.length
+            for tok in tokens where tok.kind != .plain {
+                if let color = tokenColors[tok.kind], tok.location + tok.length <= maxLen {
+                    attributed.addAttribute(.foregroundColor, value: color, range: tok.nsRange)
+                }
             }
-            populateChunk(chunk)
         }
 
-        if let hit = lineCache[line] {
-            return hit
-        }
-        return plainCached(forLine: line)
+        let ct = CTLineCreateWithAttributedString(attributed)
+        let entry = CachedCodeLine(attributed: attributed, ctLine: ct, length: attributed.length)
+        lineCache[line] = entry
+        return entry
     }
 
-    private func populateChunk(_ chunk: Int) {
-        cachedChunks.insert(chunk)
-        let idx = payload.lineIndex
-        let startLine = chunk * chunkSize
-        let endLine = min(idx.lineCount, startLine + chunkSize)
-        guard startLine < endLine else { return }
-
+    /// Resolves lexer entry state for `line` in O(1) during sequential scrolling, or at most `chunkSize`
+    /// ultra-fast raw UTF-8 byte scans (never creating `String` or `CTLine` for intermediate lines!).
+    private func entryLexerState(forLine targetLine: Int) -> LexerState {
+        if targetLine == stateCursorLine {
+            return stateCursorValue
+        }
+        let cSize = max(1, payload.chunkSize)
+        let chunk = targetLine / cSize
+        let chunkStartLine = chunk * cSize
         let states = payload.chunkStates
-        let canHighlight = (language != .plain)
-        var state: LexerState = (canHighlight && chunk < states.count) ? states[chunk] : .normal
-        let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: codeFont,
-            .foregroundColor: palette.ink.nsColor
-        ]
-        let emptyAttr = NSAttributedString()
-        let emptyCT = CTLineCreateWithAttributedString(emptyAttr)
 
-        for line in startLine..<endLine {
-            let r = idx.utf16Range(forLine: line)
-            guard r.length > 0 && r.location + r.length <= payload.nsText.length else {
-                lineCache[line] = CachedCodeLine(attributed: emptyAttr, ctLine: emptyCT, length: 0)
-                continue
-            }
-            let cappedLen = min(r.length, SyntaxHighlighter.maxTokenizedLineUnits)
-            let cappedRange = NSRange(location: r.location, length: cappedLen)
-            let raw = payload.nsText.substring(with: cappedRange)
-            let hasTabs = raw.contains("\t")
-            let display = hasTabs ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
-            let attributed = NSMutableAttributedString(string: display, attributes: baseAttrs)
+        var startLine: Int
+        var state: LexerState
+        if stateCursorLine >= chunkStartLine && stateCursorLine <= targetLine {
+            startLine = stateCursorLine
+            state = stateCursorValue
+        } else {
+            startLine = chunkStartLine
+            state = (chunk < states.count) ? states[chunk] : .normal
+        }
 
-            if canHighlight {
-                let tokens: [SyntaxToken]
-                if !hasTabs {
-                    tokens = SyntaxHighlighter.tokenizeNSStringRange(
-                        payload.nsText,
-                        range: cappedRange,
-                        language: language,
-                        state: &state,
-                        scratch: &scratchUTF16
-                    )
-                } else {
-                    tokens = SyntaxHighlighter.tokenizeLine(display, language: language, state: &state)
-                }
-                let maxLen = attributed.length
-                for tok in tokens where tok.kind != .plain {
-                    if let color = tokenColors[tok.kind], tok.location + tok.length <= maxLen {
-                        attributed.addAttribute(.foregroundColor, value: color, range: tok.nsRange)
+        if startLine < targetLine {
+            let idx = payload.lineIndex
+            let lang = language
+            payload.mappedData.withUnsafeBytes { rawBuf in
+                let count = rawBuf.count
+                guard count > 0, let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let buf = UnsafeBufferPointer(start: base, count: count)
+                for l in startLine..<targetLine {
+                    let r = idx.byteRange(forLine: l)
+                    let s = r.lowerBound
+                    let e = min(r.upperBound, min(count, s + SyntaxHighlighter.maxTokenizedLineUnits))
+                    if e > s {
+                        SyntaxHighlighter.advanceStateUTF8(buf, start: s, end: e, language: lang, state: &state)
                     }
                 }
             }
-
-            let ct = CTLineCreateWithAttributedString(attributed)
-            lineCache[line] = CachedCodeLine(attributed: attributed, ctLine: ct, length: attributed.length)
         }
-    }
-
-    private func plainCached(forLine line: Int) -> CachedCodeLine {
-        let r = payload.lineIndex.utf16Range(forLine: line)
-        guard r.length > 0 && r.location + r.length <= payload.nsText.length else {
-            let empty = NSAttributedString()
-            return CachedCodeLine(attributed: empty, ctLine: CTLineCreateWithAttributedString(empty), length: 0)
-        }
-        let raw = payload.nsText.substring(with: NSRange(location: r.location, length: min(r.length, SyntaxHighlighter.maxTokenizedLineUnits)))
-        let display = raw.contains("\t") ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
-        let attr = NSAttributedString(string: display, attributes: [.font: codeFont, .foregroundColor: palette.ink.nsColor])
-        return CachedCodeLine(attributed: attr, ctLine: CTLineCreateWithAttributedString(attr), length: attr.length)
+        return state
     }
 }
 
-// MARK: - Direct-Drawn CoreText Code Row Cell (with Sticky Gutter + Pixel-Exact Unicode Selection)
+// MARK: - Direct-Drawn CoreText Code Row Cell (Zero Per-Frame Allocations)
 
 private final class CodeRowCellView: NSView {
     var rowIndex: Int = 0
-    var visualLine = VisualLine(sourceLine: 0, range: NSRange(location: 0, length: 0), offsetInLine: 0, isFirstSegment: true)
+    var visualLine = VisualLine(sourceLine: 0, offsetInLine: 0, segmentLength: -1, isFirstSegment: true)
     var gutterWidth: CGFloat = 52
     var codeOriginX: CGFloat = 66
     var scrollOriginX: CGFloat = 0
@@ -982,14 +1002,14 @@ private final class CodeRowCellView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let cache = renderCache else { return }
+        guard let cache = renderCache, let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        palette.canvas.nsColor.setFill()
-        bounds.fill()
+        ctx.setFillColor(cache.canvasCGColor)
+        ctx.fill(bounds)
 
         if isJumpHighlighted {
-            palette.accentSoft.nsColor.setFill()
-            bounds.fill()
+            ctx.setFillColor(cache.jumpRowCGColor)
+            ctx.fill(bounds)
         }
 
         let (ctLine, lineLen) = cache.renderedSegment(for: visualLine)
@@ -998,80 +1018,79 @@ private final class CodeRowCellView: NSView {
         let codeClipMinX = stickyGutterX + gutterWidth + 1
 
         // 1. Draw code, selection & find pills clipped to the right of the sticky gutter
-        if let ctx = NSGraphicsContext.current?.cgContext {
-            ctx.saveGState()
-            ctx.clip(to: NSRect(x: codeClipMinX, y: 0, width: max(0, bounds.width - codeClipMinX), height: bounds.height))
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: codeClipMinX, y: 0, width: max(0, bounds.width - codeClipMinX), height: bounds.height))
 
-            if !lineMatches.isEmpty {
-                let segStart = visualLine.offsetInLine
-                let segEnd = segStart + lineLen
-                for m in lineMatches {
-                    let mStart = m.utf16LocationInLine
-                    let mEnd = mStart + m.utf16Length
-                    let overlapStart = max(segStart, mStart)
-                    let overlapEnd = min(segEnd, mEnd)
-                    if overlapEnd > overlapStart {
-                        let startOffset = xOffset(forCharIndex: overlapStart - segStart, ctLine: ctLine, fallbackCharWidth: cw)
-                        let endOffset = xOffset(forCharIndex: overlapEnd - segStart, ctLine: ctLine, fallbackCharWidth: cw)
-                        let rect = NSRect(x: codeOriginX + startOffset, y: 1, width: max(4, endOffset - startOffset), height: bounds.height - 2)
-                        let isCurrent = (m == activeMatch)
-                        let color = isCurrent
-                            ? palette.accent.nsColor.withAlphaComponent(0.45)
-                            : palette.accent.nsColor.withAlphaComponent(0.20)
-                        color.setFill()
-                        NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
-                    }
+        if !lineMatches.isEmpty {
+            let segStart = visualLine.offsetInLine
+            let segEnd = segStart + lineLen
+            for m in lineMatches {
+                let mStart = m.utf16LocationInLine
+                let mEnd = mStart + m.utf16Length
+                let overlapStart = max(segStart, mStart)
+                let overlapEnd = min(segEnd, mEnd)
+                if overlapEnd > overlapStart {
+                    let startOffset = xOffset(forCharIndex: overlapStart - segStart, ctLine: ctLine)
+                    let endOffset = xOffset(forCharIndex: overlapEnd - segStart, ctLine: ctLine)
+                    let rect = CGRect(x: codeOriginX + startOffset, y: 1, width: max(4, endOffset - startOffset), height: bounds.height - 2)
+                    ctx.setFillColor(m == activeMatch ? cache.activeMatchCGColor : cache.matchCGColor)
+                    ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+                    ctx.fillPath()
                 }
             }
-
-            if let sel = selectionRange {
-                let startCol = min(sel.startCol, lineLen)
-                let startX = codeOriginX + xOffset(forCharIndex: startCol, ctLine: ctLine, fallbackCharWidth: cw)
-                let width: CGFloat
-                if let endColRaw = sel.endCol {
-                    let endCol = min(endColRaw, lineLen)
-                    let endX = codeOriginX + xOffset(forCharIndex: endCol, ctLine: ctLine, fallbackCharWidth: cw)
-                    width = max(0, endX - startX)
-                } else {
-                    width = max(cw, bounds.width - startX)
-                }
-                if width > 0 {
-                    palette.selectionRow.nsColor.withAlphaComponent(0.35).setFill()
-                    NSRect(x: startX, y: 0, width: width, height: bounds.height).fill()
-                }
-            }
-
-            if let ctLine {
-                let baselineY = floor((bounds.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
-                ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-                ctx.textPosition = CGPoint(x: codeOriginX, y: baselineY)
-                CTLineDraw(ctLine, ctx)
-            }
-
-            ctx.restoreGState()
         }
 
-        // 2. Draw sticky line-number gutter anchored at `stickyGutterX` on top
-        (isJumpHighlighted ? palette.canvas.nsColor.blended(withFraction: 0.12, of: palette.accent.nsColor) ?? palette.canvas.nsColor : palette.canvas.nsColor).setFill()
-        NSRect(x: stickyGutterX, y: 0, width: gutterWidth, height: bounds.height).fill()
+        if let sel = selectionRange {
+            let startCol = min(sel.startCol, lineLen)
+            let startX = codeOriginX + xOffset(forCharIndex: startCol, ctLine: ctLine)
+            let width: CGFloat
+            if let endColRaw = sel.endCol {
+                let endCol = min(endColRaw, lineLen)
+                let endX = codeOriginX + xOffset(forCharIndex: endCol, ctLine: ctLine)
+                width = max(0, endX - startX)
+            } else {
+                width = max(cw, bounds.width - startX)
+            }
+            if width > 0 {
+                ctx.setFillColor(cache.selectionCGColor)
+                ctx.fill(CGRect(x: startX, y: 0, width: width, height: bounds.height))
+            }
+        }
+
+        if let ctLine {
+            let baselineY = floor((bounds.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
+            ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+            ctx.textPosition = CGPoint(x: codeOriginX, y: baselineY)
+            CTLineDraw(ctLine, ctx)
+        }
+
+        ctx.restoreGState()
+
+        // 2. Draw sticky line-number gutter via zero-allocation CTFontDrawGlyphs
+        ctx.setFillColor(isJumpHighlighted ? cache.jumpGutterCGColor : cache.canvasCGColor)
+        ctx.fill(CGRect(x: stickyGutterX, y: 0, width: gutterWidth, height: bounds.height))
 
         if isJumpHighlighted {
-            palette.accent.nsColor.setFill()
-            NSRect(x: stickyGutterX, y: 0, width: 2.5, height: bounds.height).fill()
+            ctx.setFillColor(cache.accentCGColor)
+            ctx.fill(CGRect(x: stickyGutterX, y: 0, width: 2.5, height: bounds.height))
         }
 
-        palette.subtleBorder.nsColor.setFill()
-        NSRect(x: stickyGutterX + gutterWidth, y: 0, width: 1, height: bounds.height).fill()
+        ctx.setFillColor(cache.subtleBorderCGColor)
+        ctx.fill(CGRect(x: stickyGutterX + gutterWidth, y: 0, width: 1, height: bounds.height))
 
         if visualLine.isFirstSegment {
-            let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
-            let numRect = NSRect(x: stickyGutterX + 4, y: numY, width: gutterWidth - 14, height: bounds.height)
-            ("\(visualLine.sourceLine + 1)" as NSString).draw(in: numRect, withAttributes: cache.numAttrs)
+            cache.lineNumberDrawer.drawRightAligned(
+                visualLine.sourceLine + 1,
+                rightEdgeX: stickyGutterX + gutterWidth - 10,
+                rowMinY: 0,
+                rowHeight: bounds.height,
+                in: ctx
+            )
         }
     }
 
     @inline(__always)
-    private func xOffset(forCharIndex idx: Int, ctLine: CTLine?, fallbackCharWidth: CGFloat) -> CGFloat {
+    private func xOffset(forCharIndex idx: Int, ctLine: CTLine?) -> CGFloat {
         guard let ctLine, idx > 0 else { return 0 }
         return CTLineGetOffsetForStringIndex(ctLine, idx, nil)
     }

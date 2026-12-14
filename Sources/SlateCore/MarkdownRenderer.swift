@@ -487,7 +487,7 @@ public enum MarkdownRenderer {
             let c = chars[i]
 
             // Backslash escape
-            if c == "\\" && i + 1 < n && "\\`*_{}[]()#+-.!~|<>".contains(chars[i + 1]) {
+            if c == "\\" && i + 1 < n && isEscapableMarkdownChar(chars[i + 1]) {
                 out.append(escapeChar(chars[i + 1]))
                 i += 2
                 continue
@@ -576,13 +576,14 @@ public enum MarkdownRenderer {
                 }
             }
 
-            // Autolink bare https://
-            if c == "h" && i + 8 < n {
-                let tail = String(chars[i..<min(n, i + 8)])
-                if tail.hasPrefix("https://") || tail.hasPrefix("http://") {
+            // Autolink bare https:// or http:// (zero allocation on ordinary 'h' letters!)
+            if c == "h" && i + 7 < n && chars[i + 1] == "t" && chars[i + 2] == "t" && chars[i + 3] == "p" {
+                let isHTTPS = chars[i + 4] == "s" && chars[i + 5] == ":" && chars[i + 6] == "/" && chars[i + 7] == "/"
+                let isHTTP = chars[i + 4] == ":" && chars[i + 5] == "/" && chars[i + 6] == "/"
+                if isHTTPS || isHTTP {
                     var j = i
-                    while j < n && !chars[j].isWhitespace && !"<>()\"'".contains(chars[j]) { j += 1 }
-                    while j > i && ".,;:!?".contains(chars[j - 1]) { j -= 1 }
+                    while j < n && !chars[j].isWhitespace && !isURLStopChar(chars[j]) { j += 1 }
+                    while j > i && isTrailingURLPunct(chars[j - 1]) { j -= 1 }
                     let url = String(chars[i..<j])
                     out.append("<a href=\"\(escapeAttribute(url))\">\(escapeHTML(url))</a>")
                     i = j
@@ -727,6 +728,32 @@ public enum MarkdownRenderer {
             .joined(separator: "-")
     }
 
+    @inline(__always)
+    private static func isEscapableMarkdownChar(_ c: Character) -> Bool {
+        switch c {
+        case "\\", "`", "*", "_", "{", "}", "[", "]", "(", ")", "#", "+", "-", ".", "!", "~", "|", "<", ">":
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always)
+    private static func isURLStopChar(_ c: Character) -> Bool {
+        switch c {
+        case "<", ">", "(", ")", "\"", "'": return true
+        default: return false
+        }
+    }
+
+    @inline(__always)
+    private static func isTrailingURLPunct(_ c: Character) -> Bool {
+        switch c {
+        case ".", ",", ";", ":", "!", "?": return true
+        default: return false
+        }
+    }
+
     private static func escapeChar(_ c: Character) -> String {
         switch c {
         case "&": return "&amp;"
@@ -737,8 +764,18 @@ public enum MarkdownRenderer {
     }
 
     public static func escapeHTML(_ s: String) -> String {
+        // Fast zero-allocation path when string contains no HTML special bytes
+        var needsEscape = false
+        for b in s.utf8 {
+            if b == 38 || b == 60 || b == 62 {
+                needsEscape = true
+                break
+            }
+        }
+        if !needsEscape { return s }
+
         var out = ""
-        out.reserveCapacity(s.count)
+        out.reserveCapacity(s.utf8.count + 16)
         for c in s {
             switch c {
             case "&": out.append("&amp;")

@@ -556,17 +556,27 @@ private final class DiffRenderCache {
     var numFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     var fontAscent: CGFloat = 11.0
     var charWidth: CGFloat = 8.1
-    var numAttrs: [NSAttributedString.Key: Any] = [:]
+    let lineNumberDrawer = LineNumberGlyphDrawer()
     var hunkAttrs: [NSAttributedString.Key: Any] = [:]
+
+    // Cached CGColors (zero per-frame NSColor allocations)
+    var canvasCG: CGColor = NSColor.black.cgColor
+    var borderCG: CGColor = NSColor.separatorColor.cgColor
+    var subtleBorderCG: CGColor = NSColor.separatorColor.cgColor
+    var selectionRowCG: CGColor = NSColor.selectedTextBackgroundColor.cgColor
+    var splitEmptyCG: CGColor = NSColor.controlBackgroundColor.cgColor
+    var hunkBgCG: CGColor = NSColor.controlBackgroundColor.cgColor
+    var addedBgCG: CGColor = NSColor.systemGreen.cgColor
+    var addedWordBgCG: CGColor = NSColor.systemGreen.cgColor
+    var removedBgCG: CGColor = NSColor.systemRed.cgColor
+    var removedWordBgCG: CGColor = NSColor.systemRed.cgColor
+    var signAddedAttrs: [NSAttributedString.Key: Any] = [:]
+    var signRemovedAttrs: [NSAttributedString.Key: Any] = [:]
+    var signContextAttrs: [NSAttributedString.Key: Any] = [:]
+
     private var tokenColors: [TokenKind: NSColor] = [:]
     private var lineCache: [Int: CTLine] = [:]
     private let maxCachedLines = 600
-
-    private let rightPara: NSMutableParagraphStyle = {
-        let p = NSMutableParagraphStyle()
-        p.alignment = .right
-        return p
-    }()
 
     func reset(language: Language, palette: SlatePalette, fontSize: CGFloat) {
         self.language = language
@@ -576,15 +586,24 @@ private final class DiffRenderCache {
         self.numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
         self.fontAscent = codeFont.ascender
         self.charWidth = ("M" as NSString).size(withAttributes: [.font: codeFont]).width
-        self.numAttrs = [
-            .font: numFont,
-            .foregroundColor: palette.gutterText.nsColor,
-            .paragraphStyle: rightPara
-        ]
-        self.hunkAttrs = [
-            .font: numFont,
-            .foregroundColor: palette.diffHunkText.nsColor
-        ]
+        self.lineNumberDrawer.configure(font: numFont, color: palette.gutterText.nsColor)
+
+        self.canvasCG = palette.canvas.nsColor.cgColor
+        self.borderCG = palette.border.nsColor.cgColor
+        self.subtleBorderCG = palette.subtleBorder.nsColor.cgColor
+        self.selectionRowCG = palette.selectionRow.nsColor.cgColor
+        self.splitEmptyCG = palette.sidebar.nsColor.withAlphaComponent(0.45).cgColor
+        self.hunkBgCG = palette.diffHunkBg.nsColor.cgColor
+        self.addedBgCG = palette.diffAddedBg.nsColor.cgColor
+        self.addedWordBgCG = palette.diffAddedWordBg.nsColor.cgColor
+        self.removedBgCG = palette.diffRemovedBg.nsColor.cgColor
+        self.removedWordBgCG = palette.diffRemovedWordBg.nsColor.cgColor
+
+        self.signAddedAttrs = [.font: codeFont, .foregroundColor: palette.diffAddedText.nsColor]
+        self.signRemovedAttrs = [.font: codeFont, .foregroundColor: palette.diffRemovedText.nsColor]
+        self.signContextAttrs = [.font: codeFont, .foregroundColor: palette.gutterText.nsColor]
+        self.hunkAttrs = [.font: numFont, .foregroundColor: palette.diffHunkText.nsColor]
+
         self.tokenColors = [
             .keyword: palette.synKeyword.nsColor,
             .type: palette.synType.nsColor,
@@ -669,7 +688,7 @@ private final class DiffRowCellView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let cache = renderCache else { return }
+        guard let cache = renderCache, let ctx = NSGraphicsContext.current?.cgContext else { return }
 
         switch content {
         case .none:
@@ -678,47 +697,47 @@ private final class DiffRowCellView: NSView {
         case .unified(let row):
             switch row {
             case .hunkHeader(let text, _):
-                drawHunkHeader(text, cache: cache)
+                drawHunkHeader(text, cache: cache, ctx: ctx)
             case .line(let line):
-                drawUnifiedLine(line, cache: cache)
+                drawUnifiedLine(line, cache: cache, ctx: ctx)
             }
 
         case .split(let row):
             switch row {
             case .hunkHeader(let text, _):
-                drawHunkHeader(text, cache: cache)
+                drawHunkHeader(text, cache: cache, ctx: ctx)
             case .pair(let left, let right):
                 let midX = floor(bounds.width * 0.5)
                 let leftRect = NSRect(x: 0, y: 0, width: midX, height: bounds.height)
                 let rightRect = NSRect(x: midX + 1, y: 0, width: max(0, bounds.width - midX - 1), height: bounds.height)
-                drawSplitHalf(left, in: leftRect, isLeft: true, cache: cache)
-                palette.border.nsColor.setFill()
-                NSRect(x: midX, y: 0, width: 1, height: bounds.height).fill()
-                drawSplitHalf(right, in: rightRect, isLeft: false, cache: cache)
+                drawSplitHalf(left, in: leftRect, isLeft: true, cache: cache, ctx: ctx)
+                ctx.setFillColor(cache.borderCG)
+                ctx.fill(CGRect(x: midX, y: 0, width: 1, height: bounds.height))
+                drawSplitHalf(right, in: rightRect, isLeft: false, cache: cache, ctx: ctx)
             }
         }
 
         if isRowSelected {
-            palette.selectionRow.nsColor.setFill()
-            bounds.fill()
+            ctx.setFillColor(cache.selectionRowCG)
+            ctx.fill(bounds)
         }
     }
 
-    private func drawHunkHeader(_ text: String, cache: DiffRenderCache) {
-        palette.diffHunkBg.nsColor.setFill()
-        bounds.fill()
-        palette.subtleBorder.nsColor.setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 0.5).fill()
-        NSRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5).fill()
+    private func drawHunkHeader(_ text: String, cache: DiffRenderCache, ctx: CGContext) {
+        ctx.setFillColor(cache.hunkBgCG)
+        ctx.fill(bounds)
+        ctx.setFillColor(cache.subtleBorderCG)
+        ctx.fill(CGRect(x: 0, y: 0, width: bounds.width, height: 0.5))
+        ctx.fill(CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5))
 
         let y = (bounds.height - cache.numFont.pointSize - 2) * 0.5
         (text as NSString).draw(at: NSPoint(x: max(0, scrollOriginX) + 14, y: y), withAttributes: cache.hunkAttrs)
     }
 
-    private func drawUnifiedLine(_ line: DiffLine, cache: DiffRenderCache) {
-        let bgColor = backgroundColor(for: line.kind)
-        bgColor.setFill()
-        bounds.fill()
+    private func drawUnifiedLine(_ line: DiffLine, cache: DiffRenderCache, ctx: CGContext) {
+        let bgCG = backgroundCGColor(for: line.kind, cache: cache)
+        ctx.setFillColor(bgCG)
+        ctx.fill(bounds)
 
         let numColW: CGFloat = 46
         let signColW: CGFloat = 22
@@ -727,87 +746,78 @@ private final class DiffRowCellView: NSView {
         let codeX = gutterW + signColW + 4
         let visibleCodeStartX = stickyX + gutterW + signColW
 
-        // 1. Draw code clipped cleanly to the right of the sticky gutter + sign strip
         let clipRect = NSRect(x: visibleCodeStartX, y: 0, width: max(10, bounds.width - visibleCodeStartX - 12), height: bounds.height)
-        drawCTDiffLine(line, cacheKey: rowIndex &* 2, textOriginX: codeX, in: clipRect, cache: cache)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2, textOriginX: codeX, in: clipRect, cache: cache, ctx: ctx)
 
-        // 2. Draw sticky dual line numbers + sign strip pinned to `stickyX` on top
-        palette.canvas.nsColor.setFill()
-        NSRect(x: stickyX, y: 0, width: gutterW + signColW, height: bounds.height).fill()
-        bgColor.setFill()
-        NSRect(x: stickyX, y: 0, width: gutterW + signColW, height: bounds.height).fill()
+        let stickyRect = CGRect(x: stickyX, y: 0, width: gutterW + signColW, height: bounds.height)
+        ctx.setFillColor(cache.canvasCG)
+        ctx.fill(stickyRect)
+        ctx.setFillColor(bgCG)
+        ctx.fill(stickyRect)
 
-        palette.subtleBorder.nsColor.setFill()
-        NSRect(x: stickyX + gutterW, y: 0, width: 1, height: bounds.height).fill()
+        ctx.setFillColor(cache.subtleBorderCG)
+        ctx.fill(CGRect(x: stickyX + gutterW, y: 0, width: 1, height: bounds.height))
 
-        let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
         if let oldN = line.oldLine {
-            ("\(oldN)" as NSString).draw(in: NSRect(x: stickyX + 4, y: numY, width: numColW - 6, height: bounds.height), withAttributes: cache.numAttrs)
+            cache.lineNumberDrawer.drawRightAligned(oldN, rightEdgeX: stickyX + numColW - 2, rowMinY: 0, rowHeight: bounds.height, in: ctx)
         }
         if let newN = line.newLine {
-            ("\(newN)" as NSString).draw(in: NSRect(x: stickyX + numColW, y: numY, width: numColW - 4, height: bounds.height), withAttributes: cache.numAttrs)
+            cache.lineNumberDrawer.drawRightAligned(newN, rightEdgeX: stickyX + numColW * 2 - 4, rowMinY: 0, rowHeight: bounds.height, in: ctx)
         }
 
-        let sign: String = line.kind == .added ? "+" : (line.kind == .removed ? "-" : " ")
-        let signColor: NSColor = line.kind == .added ? palette.diffAddedText.nsColor
-            : (line.kind == .removed ? palette.diffRemovedText.nsColor : palette.gutterText.nsColor)
-        let codeY = (bounds.height - cache.codeFont.pointSize - 3) * 0.5
-        (sign as NSString).draw(
-            at: NSPoint(x: stickyX + gutterW + 7, y: codeY),
-            withAttributes: [.font: cache.codeFont, .foregroundColor: signColor]
-        )
+        if line.kind != .context {
+            let sign: NSString = line.kind == .added ? "+" : "-"
+            let attrs = line.kind == .added ? cache.signAddedAttrs : cache.signRemovedAttrs
+            let codeY = (bounds.height - cache.codeFont.pointSize - 3) * 0.5
+            sign.draw(at: NSPoint(x: stickyX + gutterW + 7, y: codeY), withAttributes: attrs)
+        }
     }
 
-    private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, cache: DiffRenderCache) {
+    private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, cache: DiffRenderCache, ctx: CGContext) {
         guard let line else {
-            palette.sidebar.nsColor.withAlphaComponent(0.45).setFill()
-            rect.fill()
+            ctx.setFillColor(cache.splitEmptyCG)
+            ctx.fill(rect)
             return
         }
 
-        let bg = backgroundColor(for: line.kind)
-        bg.setFill()
-        rect.fill()
+        ctx.setFillColor(backgroundCGColor(for: line.kind, cache: cache))
+        ctx.fill(rect)
 
         let numW: CGFloat = 44
-        let numY = (rect.height - cache.numFont.pointSize - 2) * 0.5
         let numVal = isLeft ? line.oldLine : line.newLine
         if let n = numVal {
-            ("\(n)" as NSString).draw(in: NSRect(x: rect.minX + 2, y: numY, width: numW - 8, height: rect.height), withAttributes: cache.numAttrs)
+            cache.lineNumberDrawer.drawRightAligned(n, rightEdgeX: rect.minX + numW - 6, rowMinY: rect.minY, rowHeight: rect.height, in: ctx)
         }
 
-        palette.subtleBorder.nsColor.setFill()
-        NSRect(x: rect.minX + numW, y: rect.minY, width: 1, height: rect.height).fill()
+        ctx.setFillColor(cache.subtleBorderCG)
+        ctx.fill(CGRect(x: rect.minX + numW, y: rect.minY, width: 1, height: rect.height))
 
-        let sign: String = line.kind == .added ? "+" : (line.kind == .removed ? "-" : " ")
-        let signColor: NSColor = line.kind == .added ? palette.diffAddedText.nsColor
-            : (line.kind == .removed ? palette.diffRemovedText.nsColor : palette.gutterText.nsColor)
-        let codeY = (rect.height - cache.codeFont.pointSize - 3) * 0.5
-        (sign as NSString).draw(
-            at: NSPoint(x: rect.minX + numW + 6, y: codeY),
-            withAttributes: [.font: cache.codeFont, .foregroundColor: signColor]
-        )
+        if line.kind != .context {
+            let sign: NSString = line.kind == .added ? "+" : "-"
+            let attrs = line.kind == .added ? cache.signAddedAttrs : cache.signRemovedAttrs
+            let codeY = (rect.height - cache.codeFont.pointSize - 3) * 0.5
+            sign.draw(at: NSPoint(x: rect.minX + numW + 6, y: codeY), withAttributes: attrs)
+        }
 
         let codeX = rect.minX + numW + 20
         let clipRect = NSRect(x: codeX, y: rect.minY, width: max(10, rect.maxX - codeX - 8), height: rect.height)
-        drawCTDiffLine(line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1), textOriginX: codeX, in: clipRect, cache: cache)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1), textOriginX: codeX, in: clipRect, cache: cache, ctx: ctx)
     }
 
-    private func drawCTDiffLine(_ line: DiffLine, cacheKey: Int, textOriginX: CGFloat, in clipRect: NSRect, cache: DiffRenderCache) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    private func drawCTDiffLine(_ line: DiffLine, cacheKey: Int, textOriginX: CGFloat, in clipRect: NSRect, cache: DiffRenderCache, ctx: CGContext) {
         ctx.saveGState()
         ctx.clip(to: clipRect)
 
         let ct = cache.ctLine(for: line, cacheKey: cacheKey)
 
         if !line.emphasizedRanges.isEmpty && !line.text.contains("\t") {
-            let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
-            wordBg.setFill()
+            ctx.setFillColor(line.kind == .added ? cache.addedWordBgCG : cache.removedWordBgCG)
             for r in line.emphasizedRanges {
                 let startX = textOriginX + CTLineGetOffsetForStringIndex(ct, r.location, nil)
                 let endX = textOriginX + CTLineGetOffsetForStringIndex(ct, r.location + r.length, nil)
-                let pill = NSRect(x: startX, y: clipRect.minY + 1, width: max(3, endX - startX), height: clipRect.height - 2)
-                NSBezierPath(roundedRect: pill, xRadius: 2.5, yRadius: 2.5).fill()
+                let pill = CGRect(x: startX, y: clipRect.minY + 1, width: max(3, endX - startX), height: clipRect.height - 2)
+                ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil))
+                ctx.fillPath()
             }
         }
 
@@ -818,11 +828,11 @@ private final class DiffRowCellView: NSView {
         ctx.restoreGState()
     }
 
-    private func backgroundColor(for kind: DiffLineKind) -> NSColor {
+    private func backgroundCGColor(for kind: DiffLineKind, cache: DiffRenderCache) -> CGColor {
         switch kind {
-        case .context: return palette.canvas.nsColor
-        case .added: return palette.diffAddedBg.nsColor
-        case .removed: return palette.diffRemovedBg.nsColor
+        case .context: return cache.canvasCG
+        case .added: return cache.addedBgCG
+        case .removed: return cache.removedBgCG
         }
     }
 }

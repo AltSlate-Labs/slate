@@ -66,9 +66,7 @@ public struct DiffDocument: Sendable, Equatable {
 public enum DiffParser {
     public static func parse(unifiedDiff: String) -> DiffDocument {
         guard !unifiedDiff.isEmpty else { return .empty }
-        let lines = unifiedDiff
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
+        let rawLines = unifiedDiff.split(separator: "\n", omittingEmptySubsequences: false)
 
         var rawBlocks: [(header: String, lines: [DiffLine])] = []
         var currentHeader: String?
@@ -79,36 +77,38 @@ public enum DiffParser {
         var deletions = 0
         var isBinary = false
 
-        for line in lines {
-            if line.hasPrefix("Binary files ") || line == "GIT binary patch" {
+        for rawSub in rawLines {
+            let sub = rawSub.last == "\r" ? rawSub.dropLast() : rawSub
+            if sub.hasPrefix("Binary files ") || sub == "GIT binary patch" {
                 isBinary = true
                 continue
             }
-            if line.hasPrefix("diff --git ") || line.hasPrefix("index ") ||
-                line.hasPrefix("--- ") || line.hasPrefix("+++ ") ||
-                line.hasPrefix("new file mode ") || line.hasPrefix("deleted file mode ") ||
-                line.hasPrefix("old mode ") || line.hasPrefix("new mode ") ||
-                line.hasPrefix("rename from ") || line.hasPrefix("rename to ") ||
-                line.hasPrefix("similarity index ") {
+            if sub.hasPrefix("diff --git ") || sub.hasPrefix("index ") ||
+                sub.hasPrefix("--- ") || sub.hasPrefix("+++ ") ||
+                sub.hasPrefix("new file mode ") || sub.hasPrefix("deleted file mode ") ||
+                sub.hasPrefix("old mode ") || sub.hasPrefix("new mode ") ||
+                sub.hasPrefix("rename from ") || sub.hasPrefix("rename to ") ||
+                sub.hasPrefix("similarity index ") {
                 continue
             }
-            if line.hasPrefix("@@ ") {
+            if sub.hasPrefix("@@ ") {
                 if let hdr = currentHeader {
                     rawBlocks.append((hdr, currentLines))
                 }
-                currentHeader = line
+                let hdrStr = String(sub)
+                currentHeader = hdrStr
                 currentLines = []
-                let parsed = parseHunkHeader(line)
+                let parsed = parseHunkHeader(hdrStr)
                 oldNum = parsed.oldStart
                 newNum = parsed.newStart
                 continue
             }
             guard currentHeader != nil else { continue }
-            if line == "\\ No newline at end of file" {
+            if sub == "\\ No newline at end of file" {
                 continue
             }
-            if let first = line.first {
-                let content = String(line.dropFirst())
+            if let first = sub.first {
+                let content = String(sub.dropFirst())
                 switch first {
                 case "+":
                     additions += 1

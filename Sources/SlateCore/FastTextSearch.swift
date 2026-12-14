@@ -12,8 +12,39 @@ public struct TextSearchMatch: Sendable, Equatable {
     }
 }
 
-/// High-speed case-insensitive text search with a raw UTF-8 ASCII fast-path (~5-10x faster than NSString.range(of:) on multi-MB files).
+/// High-speed case-insensitive text search operating directly on raw UTF-8 `Data` (mmap-friendly, zero `String` copy!).
 public enum FastTextSearch {
+    public static func search(
+        query: String,
+        inData data: Data,
+        lineIndex: LineIndex,
+        maxMatches: Int = 3000,
+        isCancelled: () -> Bool = { false }
+    ) -> [TextSearchMatch] {
+        guard !query.isEmpty, !data.isEmpty else { return [] }
+        let queryBytes = Array(query.utf8)
+        let queryIsASCII = queryBytes.allSatisfy { $0 < 0x80 }
+
+        if queryIsASCII {
+            return data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+                return searchASCIIBytes(
+                    base: base,
+                    count: rawBuf.count,
+                    queryBytes: queryBytes,
+                    lineIndex: lineIndex,
+                    isPureASCII: lineIndex.isPureASCII,
+                    maxMatches: maxMatches,
+                    isCancelled: isCancelled
+                )
+            }
+        }
+
+        let text = String(decoding: data, as: UTF8.self)
+        let utf16Index = lineIndex.isPureASCII ? lineIndex : LineIndex(text: text)
+        return search(query: query, in: text, nsText: text as NSString, lineIndex: utf16Index, maxMatches: maxMatches, isCancelled: isCancelled)
+    }
+
     public static func search(
         query: String,
         in text: String,
@@ -28,18 +59,22 @@ public enum FastTextSearch {
         let queryIsASCII = queryBytes.allSatisfy { $0 < 0x80 }
 
         if lineIndex.isPureASCII && queryIsASCII {
-            if let fast = searchASCIIUTF8(
-                queryBytes: queryBytes,
-                in: text,
-                lineIndex: lineIndex,
-                maxMatches: maxMatches,
-                isCancelled: isCancelled
-            ) {
+            if let fast = text.utf8.withContiguousStorageIfAvailable({ buf -> [TextSearchMatch] in
+                guard let base = buf.baseAddress else { return [] }
+                return searchASCIIBytes(
+                    base: base,
+                    count: buf.count,
+                    queryBytes: queryBytes,
+                    lineIndex: lineIndex,
+                    isPureASCII: true,
+                    maxMatches: maxMatches,
+                    isCancelled: isCancelled
+                )
+            }) {
                 return fast
             }
         }
 
-        // Accurate Unicode fallback
         let total = nsText.length
         var hits: [TextSearchMatch] = []
         hits.reserveCapacity(64)
@@ -58,14 +93,18 @@ public enum FastTextSearch {
         return hits
     }
 
-    private static func searchASCIIUTF8(
+    private static func searchASCIIBytes(
+        base: UnsafePointer<UInt8>,
+        count n: Int,
         queryBytes: [UInt8],
-        in text: String,
         lineIndex: LineIndex,
+        isPureASCII: Bool,
         maxMatches: Int,
         isCancelled: () -> Bool
-    ) -> [TextSearchMatch]? {
+    ) -> [TextSearchMatch] {
         let qLen = queryBytes.count
+        guard qLen <= n else { return [] }
+
         var needle = [UInt8](repeating: 0, count: qLen)
         for i in 0..<qLen {
             let b = queryBytes[i]
@@ -74,52 +113,75 @@ public enum FastTextSearch {
         let firstLower = needle[0]
         let firstUpper: UInt8 = (firstLower >= 97 && firstLower <= 122) ? (firstLower &- 32) : firstLower
 
-        return text.utf8.withContiguousStorageIfAvailable { buf -> [TextSearchMatch] in
-            let n = buf.count
-            guard qLen <= n, let base = buf.baseAddress else { return [] }
+        var hits: [TextSearchMatch] = []
+        hits.reserveCapacity(64)
+        let limit = n - qLen
+        var i = 0
+        var currentLine = 0
+        let starts = lineIndex.lineStarts
+        let lineCount = starts.count
 
-            var hits: [TextSearchMatch] = []
-            hits.reserveCapacity(64)
-            let limit = n - qLen
-            var i = 0
-            var currentLine = 0
-            let starts = lineIndex.lineStarts
-            let lineCount = starts.count
-
-            while i <= limit && hits.count < maxMatches {
-                if (i & 0x3FFF) == 0 && isCancelled() { return [] }
-                let b = base[i]
-                if b == firstLower || b == firstUpper {
-                    var matched = true
-                    if qLen > 1 {
-                        var k = 1
-                        while k < qLen {
-                            var c = base[i + k]
-                            if c >= 65 && c <= 90 { c &+= 32 }
-                            if c != needle[k] {
-                                matched = false
-                                break
-                            }
-                            k += 1
+        while i <= limit && hits.count < maxMatches {
+            if (i & 0x3FFF) == 0 && isCancelled() { return [] }
+            let b = base[i]
+            if b == firstLower || b == firstUpper {
+                var matched = true
+                if qLen > 1 {
+                    var k = 1
+                    while k < qLen {
+                        var c = base[i + k]
+                        if c >= 65 && c <= 90 { c &+= 32 }
+                        if c != needle[k] {
+                            matched = false
+                            break
                         }
-                    }
-                    if matched {
-                        // Advance monotonically through lineStarts (amortized O(1) instead of O(log L)!)
-                        while currentLine + 1 < lineCount && starts[currentLine + 1] <= i {
-                            currentLine += 1
-                        }
-                        hits.append(TextSearchMatch(
-                            line: currentLine,
-                            utf16LocationInLine: i - starts[currentLine],
-                            utf16Length: qLen
-                        ))
-                        i += qLen
-                        continue
+                        k += 1
                     }
                 }
-                i += 1
+                if matched {
+                    while currentLine + 1 < lineCount && starts[currentLine + 1] <= i {
+                        currentLine += 1
+                    }
+                    let lineStart = starts[currentLine]
+                    let utf16Col: Int
+                    if isPureASCII {
+                        utf16Col = i - lineStart
+                    } else {
+                        // Compute exact UTF-16 column for the matched non-ASCII line only
+                        let prefix = UnsafeBufferPointer(start: base.advanced(by: lineStart), count: i - lineStart)
+                        utf16Col = utf16LengthOfUTF8(prefix)
+                    }
+                    hits.append(TextSearchMatch(
+                        line: currentLine,
+                        utf16LocationInLine: utf16Col,
+                        utf16Length: qLen
+                    ))
+                    i += qLen
+                    continue
+                }
             }
-            return hits
+            i += 1
         }
+        return hits
+    }
+
+    @inline(__always)
+    private static func utf16LengthOfUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Int {
+        var count = 0
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b = bytes[i]
+            if b < 0x80 {
+                count += 1; i += 1
+            } else if b < 0xE0 {
+                count += 1; i += 2
+            } else if b < 0xF0 {
+                count += 1; i += 3
+            } else {
+                count += 2; i += 4
+            }
+        }
+        return count
     }
 }

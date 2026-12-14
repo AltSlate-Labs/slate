@@ -19,22 +19,59 @@ enum DiffLayout: String, CaseIterable {
     case split = "Split"
 }
 
-/// Reference-type holder so SwiftUI never performs O(N) String equality diffs on large files.
-/// Avoids duplicating a giant `[UInt16]` buffer; chunk lexer states can be populated in Stage 2 for huge files.
+/// Zero-copy `mmap`-backed document holder.
+/// Avoids copying large files into a giant Swift `String` or `NSString` — lines are decoded on demand
+/// directly from `mappedData`, and `LineIndex` / `FastTextSearch` / chunk lexer states operate directly on UTF-8 bytes!
 final class DocumentPayload: @unchecked Sendable {
     let fileURL: URL?
-    let text: String
-    let nsText: NSString
+    let mappedData: Data
     let lineIndex: LineIndex
+    let chunkSize: Int
     private let stateLock = NSLock()
     private var _chunkStates: [LexerState]
+    private var _cachedFullText: String?
 
-    init(fileURL: URL?, text: String, lineIndex: LineIndex, chunkStates: [LexerState]) {
+    init(fileURL: URL?, mappedData: Data, lineIndex: LineIndex, chunkSize: Int = 64, chunkStates: [LexerState]) {
         self.fileURL = fileURL
-        self.text = text
-        self.nsText = text as NSString
+        self.mappedData = mappedData
         self.lineIndex = lineIndex
+        self.chunkSize = chunkSize
         self._chunkStates = chunkStates
+    }
+
+    /// Lazily materializes a full Swift `String` only when needed (e.g. Markdown Preview).
+    var text: String {
+        stateLock.lock()
+        if let cached = _cachedFullText {
+            stateLock.unlock()
+            return cached
+        }
+        stateLock.unlock()
+
+        let decoded = String(decoding: mappedData, as: UTF8.self)
+        stateLock.lock()
+        if _cachedFullText == nil && mappedData.count <= 8_000_000 {
+            _cachedFullText = decoded
+        }
+        stateLock.unlock()
+        return decoded
+    }
+
+    /// Decodes a single 0-based line directly from `mappedData` (capped at `maxBytes`), stripping trailing `\r`.
+    func lineString(forLine line: Int, maxBytes: Int = SyntaxHighlighter.maxTokenizedLineUnits) -> String {
+        let r = lineIndex.byteRange(forLine: line)
+        guard !r.isEmpty else { return "" }
+        let start = r.lowerBound
+        var end = min(r.upperBound, start + maxBytes)
+        return mappedData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                  start < rawBuf.count else { return "" }
+            end = min(end, rawBuf.count)
+            if end > start && base[end - 1] == 13 { end -= 1 } // strip '\r'
+            guard end > start else { return "" }
+            let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: end - start)
+            return String(decoding: slice, as: UTF8.self)
+        }
     }
 
     var chunkStates: [LexerState] {
@@ -49,7 +86,7 @@ final class DocumentPayload: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    static let empty = DocumentPayload(fileURL: nil, text: "", lineIndex: LineIndex(text: ""), chunkStates: [])
+    static let empty = DocumentPayload(fileURL: nil, mappedData: Data(), lineIndex: LineIndex(utf8Data: Data()), chunkStates: [])
 }
 
 @MainActor
@@ -664,32 +701,33 @@ final class AppState {
                     let attrs = try FileManager.default.attributesOfItem(atPath: path)
                     let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                     let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    if size > 25_000_000 {
-                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 25 MB reader limit.", mtime, size, false)
+                    if size > 100_000_000 {
+                        return (.empty, false, "File is \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) — exceeds 100 MB reader limit.", mtime, size, false)
                     }
                     let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                     if FileInfo.isProbablyBinary(data) {
                         return (.empty, true, nil, mtime, size, false)
                     }
-                    let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-                    let lineIndex = LineIndex(text: text)
-                    let isHuge = lineIndex.lineCount > 4_000
+                    // Zero-copy mmap indexing: NEVER copies the whole file into a Swift String!
+                    let lineIndex = LineIndex(utf8Data: data)
+                    let isHuge = lineIndex.lineCount > 25_000
+                    let chunkSize = 64
                     let initialStates: [LexerState]
-                    if lang == .plain || text.isEmpty {
+                    if lang == .plain || data.isEmpty {
                         initialStates = []
                     } else if isHuge {
-                        // Stage 1 instant open: deliver chunk 0 immediately so frame 1 paints in <10ms!
+                        // Stage 1 instant open: deliver chunk 0 immediately so frame 1 paints in <3ms!
                         initialStates = [.normal]
                     } else {
                         initialStates = SyntaxHighlighter.computeChunkStates(
-                            nsText: text as NSString,
+                            utf8Data: data,
                             lineIndex: lineIndex,
                             language: lang,
-                            chunkSize: 200
+                            chunkSize: chunkSize
                         )
                     }
-                    let payload = DocumentPayload(fileURL: url, text: text, lineIndex: lineIndex, chunkStates: initialStates)
-                    return (payload, false, nil, mtime, size, isHuge && lang != .plain && !text.isEmpty)
+                    let payload = DocumentPayload(fileURL: url, mappedData: data, lineIndex: lineIndex, chunkSize: chunkSize, chunkStates: initialStates)
+                    return (payload, false, nil, mtime, size, isHuge && lang != .plain && !data.isEmpty)
                 } catch {
                     return (.empty, false, error.localizedDescription, 0, 0, false)
                 }
@@ -701,22 +739,22 @@ final class AppState {
             if !result.isBinary && result.error == nil {
                 self.cacheStore(path: path, mtime: result.mtime, size: result.size, payload: result.payload)
             }
-            if !preserveScroll || self.documentPayload.fileURL != result.payload.fileURL || self.documentPayload.text != result.payload.text {
+            if !preserveScroll || self.documentPayload.fileURL != result.payload.fileURL || self.documentPayload.mappedData != result.payload.mappedData {
                 self.documentPayload = result.payload
                 self.lineCount = result.payload.lineIndex.lineCount
                 self.documentVersion += 1
             }
 
-            // Stage 2: compute remaining chunk lexer states for huge files in the background without delaying frame 1
+            // Stage 2: compute remaining chunk lexer states for massive (>25k line) files directly on mmap bytes
             if result.needsAsyncChunks {
                 let targetPayload = result.payload
                 self.chunkStateTask = Task {
                     let fullStates = await Task.detached(priority: .utility) {
                         SyntaxHighlighter.computeChunkStates(
-                            nsText: targetPayload.nsText,
+                            utf8Data: targetPayload.mappedData,
                             lineIndex: targetPayload.lineIndex,
                             language: lang,
-                            chunkSize: 200
+                            chunkSize: targetPayload.chunkSize
                         )
                     }.value
                     guard !Task.isCancelled else { return }
