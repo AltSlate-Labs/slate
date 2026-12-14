@@ -7,6 +7,18 @@ struct QuickOpenView: View {
     @State private var selectedIndex: Int = 0
     @FocusState private var fieldFocused: Bool
 
+    private var lineJumpNumber: Int? {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix(":") else { return nil }
+        let digits = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+        guard !digits.isEmpty, let num = Int(digits), num >= 1 else { return nil }
+        return num
+    }
+
+    private var isLineJumpMode: Bool {
+        query.trimmingCharacters(in: .whitespaces).hasPrefix(":")
+    }
+
     private var filtered: [QuickOpenItem] {
         _ = state.quickOpenVersion
         return FuzzyMatcher.filter(state.quickOpenItems, query: query, limit: 40)
@@ -27,7 +39,7 @@ struct QuickOpenView: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(p.inkMuted.color)
 
-                    TextField("Jump to file…", text: $query)
+                    TextField("Jump to file or :line…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14))
                         .foregroundStyle(p.ink.color)
@@ -52,7 +64,25 @@ struct QuickOpenView: View {
 
                 Rectangle().fill(p.border.color).frame(height: 0.75)
 
-                if state.isQuickOpenIndexing && filtered.isEmpty {
+                if isLineJumpMode {
+                    VStack(spacing: 4) {
+                        if let line = lineJumpNumber {
+                            let clamped = min(max(1, line), max(1, state.lineCount))
+                            Text("Jump to line \(clamped) of \(max(1, state.lineCount))")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.ink.color)
+                            Text("Press Return to jump")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.inkMuted.color)
+                        } else {
+                            Text("Type a line number (1–\(max(1, state.lineCount)))")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(p.inkMuted.color)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                } else if state.isQuickOpenIndexing && filtered.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("Indexing files…")
@@ -129,6 +159,7 @@ struct QuickOpenView: View {
             .padding(.top, 76)
         }
         .onAppear {
+            query = state.quickOpenInitialQuery
             selectedIndex = 0
             fieldFocused = true
         }
@@ -154,6 +185,11 @@ struct QuickOpenView: View {
     }
 
     private func openSelected() {
+        if let line = lineJumpNumber {
+            state.jumpToLine(line)
+            state.isQuickOpenPresented = false
+            return
+        }
         let items = filtered
         guard !items.isEmpty else { return }
         let idx = min(max(0, selectedIndex), items.count - 1)

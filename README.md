@@ -14,13 +14,17 @@ A minimal, native macOS reader by **AltSlate** — built solely for reading code
 | Shortcut | Action |
 | :--- | :--- |
 | `⌘O` | Open file or folder |
-| `⌘P` | Quick Open file switcher |
+| `⌘P` | Quick Open file switcher (`:line` to jump) |
+| `⌘L` | Go to line |
 | `⌘1` / `⌘2` / `⌘3` | Source / Preview / Git Diff |
 | `⇧⌘D` | Toggle Day / Night mode |
-| `⌘B` | Toggle sidebar |
+| `⌘B` | Toggle sidebar (drag edge to resize) |
 | `⌘F` | Find in file |
+| `⌘[` / `⌘]` | Back / Forward file history |
 | `⌥Z` | Toggle word wrap |
 | `⌘↑` / `⌘↓` | Previous / Next diff hunk |
+| `⌥⌘↑` / `⌥⌘↓` | Previous / Next changed file |
+| `⇧⌘C` | Copy relative file path |
 | `⌘+` / `⌘-` / `⌘0` | Zoom font size |
 
 ## Build & Install

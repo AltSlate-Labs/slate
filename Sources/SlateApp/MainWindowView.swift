@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct MainWindowView: View {
     @Bindable var state: AppState
     @State private var isDropTargeted = false
+    @State private var sidebarDragStartWidth: CGFloat?
 
     var body: some View {
         let p = state.palette
@@ -17,9 +18,9 @@ struct MainWindowView: View {
                 HStack(spacing: 0) {
                     if state.sidebarVisible {
                         SidebarView(state: state)
-                            .frame(width: 232)
+                            .frame(width: state.sidebarWidth)
                             .clipped()
-                        Rectangle().fill(p.border.color).frame(width: 0.75)
+                        sidebarResizeHandle(borderColor: p.border.color)
                     }
 
                     readerCanvas
@@ -257,7 +258,8 @@ struct MainWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(p.canvas.color)
             } else {
-                // Keep Source & Preview views mounted so ⌘1 <-> ⌘2 switching is 0ms with preserved scroll
+                // Keep Source & Preview views mounted once activated so ⌘1 <-> ⌘2 is 0ms;
+                // defer WKWebView instantiation until Preview is actually used (saves ~85 MB RAM on pure-code sessions).
                 ZStack {
                     CodeReaderView(
                         payload: state.documentPayload,
@@ -267,12 +269,16 @@ struct MainWindowView: View {
                         palette: p,
                         fontSize: state.fontSize,
                         wordWrap: state.wordWrap,
-                        findTrigger: state.findTrigger
+                        findTrigger: state.findTrigger,
+                        jumpToLineTarget: state.jumpToLineTarget,
+                        jumpToLineTrigger: state.jumpToLineTrigger,
+                        savedScrollOrigin: { url in state.savedScrollOffset(for: url) },
+                        onSaveScrollOrigin: { origin, url in state.saveScrollOffset(origin, for: url) }
                     )
                     .opacity(state.viewMode == .source ? 1 : 0)
                     .allowsHitTesting(state.viewMode == .source)
 
-                    if file.supportsPreview {
+                    if file.supportsPreview && (state.hasActivatedPreview || state.viewMode == .preview) {
                         PreviewView(
                             file: file,
                             workspaceRoot: state.workspaceRoot,
@@ -405,6 +411,37 @@ struct MainWindowView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(p.inkMuted.color)
         }
+    }
+
+    private func sidebarResizeHandle(borderColor: Color) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(borderColor)
+                .frame(width: 0.75)
+        }
+        .frame(width: 5)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if sidebarDragStartWidth == nil {
+                        sidebarDragStartWidth = state.sidebarWidth
+                    }
+                    let base = sidebarDragStartWidth ?? state.sidebarWidth
+                    state.sidebarWidth = min(420, max(170, base + value.translation.width))
+                }
+                .onEnded { _ in
+                    sidebarDragStartWidth = nil
+                }
+        )
+        .padding(.horizontal, -2)
     }
 
     private func abbreviateHome(_ path: String) -> String {

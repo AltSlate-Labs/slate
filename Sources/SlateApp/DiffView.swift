@@ -245,13 +245,13 @@ private struct DiffTableView: NSViewRepresentable {
         table.focusRingType = .none
         table.backgroundColor = palette.canvas.nsColor
         table.autoresizingMask = [.width]
-        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.columnAutoresizingStyle = .noColumnAutoresizing
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("diff"))
         column.width = 900
         column.minWidth = 200
-        column.maxWidth = 100_000
-        column.resizingMask = .autoresizingMask
+        column.maxWidth = 200_000
+        column.resizingMask = []
         table.addTableColumn(column)
 
         table.delegate = context.coordinator
@@ -261,8 +261,7 @@ private struct DiffTableView: NSViewRepresentable {
         }
 
         scrollView.documentView = table
-        context.coordinator.tableView = table
-        context.coordinator.scrollView = scrollView
+        context.coordinator.attach(scrollView: scrollView, tableView: table)
         return scrollView
     }
 
@@ -278,6 +277,10 @@ private struct DiffTableView: NSViewRepresentable {
         )
     }
 
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         weak var tableView: NSTableView?
@@ -290,10 +293,80 @@ private struct DiffTableView: NSViewRepresentable {
         private var fontSize: CGFloat = 13.5
         private var lastJumpTrigger: Int = 0
         private var currentHunkCursor: Int = -1
+        private var maxUnifiedLineChars: Int = 80
+        private var lastScrollOriginX: CGFloat = 0
         private let renderCache = DiffRenderCache()
+        private var clipFrameObserver: NSObjectProtocol?
+        private var clipBoundsObserver: NSObjectProtocol?
 
         private var rowHeight: CGFloat {
             ceil(fontSize * 1.56)
+        }
+
+        func attach(scrollView: NSScrollView, tableView: NSTableView) {
+            self.scrollView = scrollView
+            self.tableView = tableView
+
+            scrollView.contentView.postsFrameChangedNotifications = true
+            clipFrameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateColumnWidth()
+                }
+            }
+
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            clipBoundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleHorizontalScroll()
+                }
+            }
+        }
+
+        func detach() {
+            if let obs = clipFrameObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = clipBoundsObserver { NotificationCenter.default.removeObserver(obs) }
+            clipFrameObserver = nil
+            clipBoundsObserver = nil
+        }
+
+        private func handleHorizontalScroll() {
+            guard layout == .unified, let scrollView, let tableView else { return }
+            let newX = max(0, scrollView.contentView.bounds.minX)
+            if abs(newX - lastScrollOriginX) > 0.25 {
+                lastScrollOriginX = newX
+                let visible = tableView.rows(in: tableView.visibleRect)
+                guard visible.length > 0 else { return }
+                for r in visible.location..<(visible.location + visible.length) {
+                    if let cell = tableView.view(atColumn: 0, row: r, makeIfNecessary: false) as? DiffRowCellView {
+                        cell.scrollOriginX = newX
+                        cell.needsDisplay = true
+                    }
+                }
+            }
+        }
+
+        private func updateColumnWidth() {
+            guard let scrollView, let tableView, let col = tableView.tableColumns.first else { return }
+            let clipW = max(300, scrollView.contentSize.width)
+            let desired: CGFloat
+            if layout == .unified {
+                let capped = min(maxUnifiedLineChars, 1500)
+                let contentW: CGFloat = 132 + CGFloat(capped) * renderCache.charWidth + 48
+                desired = max(clipW, ceil(contentW))
+            } else {
+                desired = clipW
+            }
+            if abs(col.width - desired) > 1 {
+                col.width = desired
+            }
         }
 
         func update(
@@ -305,14 +378,23 @@ private struct DiffTableView: NSViewRepresentable {
             hunkJumpDelta: Int,
             hunkJumpTrigger: Int
         ) {
-            let needsReload = (document != self.document) ||
+            let docChanged = (document != self.document)
+            let needsReload = docChanged ||
                 (language != self.language) ||
                 (layout != self.layout) ||
                 (palette.mode != self.palette.mode) ||
                 (abs(fontSize - self.fontSize) > 0.01)
 
-            if document != self.document {
+            if docChanged {
                 currentHunkCursor = -1
+                var m = 80
+                for row in document.unifiedRows {
+                    if case .line(let l) = row {
+                        let len = l.text.count
+                        if len > m { m = len }
+                    }
+                }
+                maxUnifiedLineChars = m
             }
 
             self.document = document
@@ -323,11 +405,18 @@ private struct DiffTableView: NSViewRepresentable {
 
             if let scrollView, let tableView {
                 scrollView.backgroundColor = palette.canvas.nsColor
+                scrollView.hasHorizontalScroller = (layout == .unified)
                 tableView.backgroundColor = palette.canvas.nsColor
                 if needsReload {
                     renderCache.reset(language: language, palette: palette, fontSize: fontSize)
                     tableView.rowHeight = rowHeight
+                    updateColumnWidth()
                     tableView.reloadData()
+                    if layout == .split {
+                        scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollView.contentView.bounds.minY))
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                        lastScrollOriginX = 0
+                    }
                 }
             }
 
@@ -404,6 +493,7 @@ private struct DiffTableView: NSViewRepresentable {
                 ?? DiffRowCellView(frame: .zero)
             cell.identifier = cellID
             cell.isRowSelected = tableView.selectedRowIndexes.contains(row)
+            cell.scrollOriginX = (layout == .unified) ? max(0, scrollView?.contentView.bounds.minX ?? 0) : 0
 
             if layout == .unified {
                 cell.configureUnified(
@@ -558,6 +648,7 @@ private final class DiffRowCellView: NSView {
     private var palette: SlatePalette = .day
     private weak var renderCache: DiffRenderCache?
     var isRowSelected: Bool = false
+    var scrollOriginX: CGFloat = 0
 
     override var isFlipped: Bool { true }
 
@@ -621,7 +712,7 @@ private final class DiffRowCellView: NSView {
         NSRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5).fill()
 
         let y = (bounds.height - cache.numFont.pointSize - 2) * 0.5
-        (text as NSString).draw(at: NSPoint(x: 14, y: y), withAttributes: cache.hunkAttrs)
+        (text as NSString).draw(at: NSPoint(x: max(0, scrollOriginX) + 14, y: y), withAttributes: cache.hunkAttrs)
     }
 
     private func drawUnifiedLine(_ line: DiffLine, cache: DiffRenderCache) {
@@ -632,16 +723,29 @@ private final class DiffRowCellView: NSView {
         let numColW: CGFloat = 46
         let signColW: CGFloat = 22
         let gutterW = numColW * 2 + 8
+        let stickyX = max(0, scrollOriginX)
+        let codeX = gutterW + signColW + 4
+        let visibleCodeStartX = stickyX + gutterW + signColW
+
+        // 1. Draw code clipped cleanly to the right of the sticky gutter + sign strip
+        let clipRect = NSRect(x: visibleCodeStartX, y: 0, width: max(10, bounds.width - visibleCodeStartX - 12), height: bounds.height)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2, textOriginX: codeX, in: clipRect, cache: cache)
+
+        // 2. Draw sticky dual line numbers + sign strip pinned to `stickyX` on top
+        palette.canvas.nsColor.setFill()
+        NSRect(x: stickyX, y: 0, width: gutterW + signColW, height: bounds.height).fill()
+        bgColor.setFill()
+        NSRect(x: stickyX, y: 0, width: gutterW + signColW, height: bounds.height).fill()
 
         palette.subtleBorder.nsColor.setFill()
-        NSRect(x: gutterW, y: 0, width: 1, height: bounds.height).fill()
+        NSRect(x: stickyX + gutterW, y: 0, width: 1, height: bounds.height).fill()
 
         let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
         if let oldN = line.oldLine {
-            ("\(oldN)" as NSString).draw(in: NSRect(x: 4, y: numY, width: numColW - 6, height: bounds.height), withAttributes: cache.numAttrs)
+            ("\(oldN)" as NSString).draw(in: NSRect(x: stickyX + 4, y: numY, width: numColW - 6, height: bounds.height), withAttributes: cache.numAttrs)
         }
         if let newN = line.newLine {
-            ("\(newN)" as NSString).draw(in: NSRect(x: numColW, y: numY, width: numColW - 4, height: bounds.height), withAttributes: cache.numAttrs)
+            ("\(newN)" as NSString).draw(in: NSRect(x: stickyX + numColW, y: numY, width: numColW - 4, height: bounds.height), withAttributes: cache.numAttrs)
         }
 
         let sign: String = line.kind == .added ? "+" : (line.kind == .removed ? "-" : " ")
@@ -649,13 +753,9 @@ private final class DiffRowCellView: NSView {
             : (line.kind == .removed ? palette.diffRemovedText.nsColor : palette.gutterText.nsColor)
         let codeY = (bounds.height - cache.codeFont.pointSize - 3) * 0.5
         (sign as NSString).draw(
-            at: NSPoint(x: gutterW + 7, y: codeY),
+            at: NSPoint(x: stickyX + gutterW + 7, y: codeY),
             withAttributes: [.font: cache.codeFont, .foregroundColor: signColor]
         )
-
-        let codeX = gutterW + signColW + 4
-        let clipRect = NSRect(x: codeX, y: 0, width: max(10, bounds.width - codeX - 12), height: bounds.height)
-        drawCTDiffLine(line, cacheKey: rowIndex &* 2, in: clipRect, cache: cache)
     }
 
     private func drawSplitHalf(_ line: DiffLine?, in rect: NSRect, isLeft: Bool, cache: DiffRenderCache) {
@@ -690,31 +790,30 @@ private final class DiffRowCellView: NSView {
 
         let codeX = rect.minX + numW + 20
         let clipRect = NSRect(x: codeX, y: rect.minY, width: max(10, rect.maxX - codeX - 8), height: rect.height)
-        drawCTDiffLine(line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1), in: clipRect, cache: cache)
+        drawCTDiffLine(line, cacheKey: rowIndex &* 2 + (isLeft ? 0 : 1), textOriginX: codeX, in: clipRect, cache: cache)
     }
 
-    private func drawCTDiffLine(_ line: DiffLine, cacheKey: Int, in clipRect: NSRect, cache: DiffRenderCache) {
+    private func drawCTDiffLine(_ line: DiffLine, cacheKey: Int, textOriginX: CGFloat, in clipRect: NSRect, cache: DiffRenderCache) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         ctx.clip(to: clipRect)
 
-        // Draw intraline change pills cleanly behind CTLine glyphs
+        let ct = cache.ctLine(for: line, cacheKey: cacheKey)
+
         if !line.emphasizedRanges.isEmpty && !line.text.contains("\t") {
             let wordBg = line.kind == .added ? palette.diffAddedWordBg.nsColor : palette.diffRemovedWordBg.nsColor
             wordBg.setFill()
-            let cw = cache.charWidth
             for r in line.emphasizedRanges {
-                let x = clipRect.minX + CGFloat(r.location) * cw
-                let w = CGFloat(r.length) * cw
-                let pill = NSRect(x: x, y: clipRect.minY + 1, width: max(3, w), height: clipRect.height - 2)
+                let startX = textOriginX + CTLineGetOffsetForStringIndex(ct, r.location, nil)
+                let endX = textOriginX + CTLineGetOffsetForStringIndex(ct, r.location + r.length, nil)
+                let pill = NSRect(x: startX, y: clipRect.minY + 1, width: max(3, endX - startX), height: clipRect.height - 2)
                 NSBezierPath(roundedRect: pill, xRadius: 2.5, yRadius: 2.5).fill()
             }
         }
 
-        let ct = cache.ctLine(for: line, cacheKey: cacheKey)
         let baselineY = floor(clipRect.minY + (clipRect.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        ctx.textPosition = CGPoint(x: clipRect.minX, y: baselineY)
+        ctx.textPosition = CGPoint(x: textOriginX, y: baselineY)
         CTLineDraw(ct, ctx)
         ctx.restoreGState()
     }

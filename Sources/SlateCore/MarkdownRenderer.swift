@@ -36,6 +36,16 @@ public enum MarkdownRenderer {
             document.documentElement.style.setProperty('--doc-font-size', px + 'px');
         };
         document.addEventListener('click', function(e) {
+            const link = e.target.closest('a[href^="#"]');
+            if (link) {
+                const targetId = decodeURIComponent(link.getAttribute('href').slice(1));
+                const el = document.getElementById(targetId);
+                if (el) {
+                    e.preventDefault();
+                    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    return;
+                }
+            }
             const btn = e.target.closest('.copy-btn');
             if (!btn) return;
             const code = btn.parentElement.querySelector('code');
@@ -794,6 +804,7 @@ public enum MarkdownRenderer {
         * { box-sizing: border-box; }
         html, body {
             margin: 0; padding: 0;
+            scroll-behavior: smooth;
             background: var(--bg);
             color: var(--ink);
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;

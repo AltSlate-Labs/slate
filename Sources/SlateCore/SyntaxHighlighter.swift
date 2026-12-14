@@ -80,6 +80,7 @@ public struct LineIndex: Sendable {
     public let lineStarts: [Int]
     public let utf16Length: Int
     public let maxLineLength: Int
+    public let isPureASCII: Bool
 
     public init(text: String) {
         var starts: [Int] = [0]
@@ -89,8 +90,6 @@ public struct LineIndex: Sendable {
             let count = buf.count
             guard let base = buf.baseAddress else { return (0, 0) }
 
-            // Quick SIMD-friendly check: scan for newlines with memchr while verifying ASCII
-            // Check high-bit in 8-byte chunks first (ultra-fast pure-ASCII check)
             var isPureASCII = true
             var p = 0
             let wordCount = count / 8
@@ -113,7 +112,6 @@ public struct LineIndex: Sendable {
             }
             guard isPureASCII else { return nil }
 
-            // Pure ASCII: UTF-8 byte offsets == UTF-16 code-unit offsets! Use NEON-accelerated memchr.
             var offset = 0
             var maxLen = 0
             while offset < count {
@@ -136,6 +134,7 @@ public struct LineIndex: Sendable {
             self.lineStarts = starts
             self.utf16Length = fast.utf16Len
             self.maxLineLength = fast.maxLen
+            self.isPureASCII = true
         } else {
             starts.removeAll(keepingCapacity: true)
             starts.append(0)
@@ -156,6 +155,7 @@ public struct LineIndex: Sendable {
             self.lineStarts = starts
             self.utf16Length = offset
             self.maxLineLength = mLen
+            self.isPureASCII = false
         }
     }
 
@@ -164,9 +164,12 @@ public struct LineIndex: Sendable {
         starts.reserveCapacity(max(64, utf16.count / 36))
         var lStart = 0
         var mLen = 0
+        var pureASCII = true
         utf16.withUnsafeBufferPointer { buf in
             for i in 0..<buf.count {
-                if buf[i] == 10 {
+                let u = buf[i]
+                if u >= 0x80 { pureASCII = false }
+                if u == 10 {
                     let len = i - lStart
                     if len > mLen { mLen = len }
                     starts.append(i + 1)
@@ -179,6 +182,7 @@ public struct LineIndex: Sendable {
         self.lineStarts = starts
         self.utf16Length = utf16.count
         self.maxLineLength = mLen
+        self.isPureASCII = pureASCII
     }
 
     public var lineCount: Int { lineStarts.count }

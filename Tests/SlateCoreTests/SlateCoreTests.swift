@@ -224,8 +224,30 @@ struct SlateCoreTests {
 
         #expect(lineIndex.lineCount == 50_001)
         #expect(lineIndex.maxLineLength == sampleLine.count - 1)
+        #expect(lineIndex.isPureASCII)
         #expect(states.count == 251)
         #expect(tokenCount > 1000)
         #expect(elapsed < 1.0)
+    }
+
+    @Test("FastTextSearch finds ASCII and Unicode matches accurately and quickly")
+    func fastTextSearchAccuracy() {
+        let sample = "alpha beta\nGamma DELTA alpha\nनमस्ते alpha world\n"
+        let idx = LineIndex(text: sample)
+        let matches = FastTextSearch.search(query: "ALPHA", in: sample, nsText: sample as NSString, lineIndex: idx)
+        #expect(matches.count == 3)
+        #expect(matches[0] == TextSearchMatch(line: 0, utf16LocationInLine: 0, utf16Length: 5))
+        #expect(matches[1] == TextSearchMatch(line: 1, utf16LocationInLine: 12, utf16Length: 5))
+        #expect(matches[2].line == 2)
+
+        // Pure-ASCII fast-path benchmark on 50,000 lines
+        let big = String(repeating: "let token = computeScore(value: 42)\n", count: 50_000)
+        let bigIdx = LineIndex(text: big)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let bigMatches = FastTextSearch.search(query: "COMPUTESCORE", in: big, nsText: big as NSString, lineIndex: bigIdx, maxMatches: 3000)
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        #expect(bigMatches.count == 3000)
+        #expect(bigMatches[0] == TextSearchMatch(line: 0, utf16LocationInLine: 12, utf16Length: 12))
+        #expect(elapsed < 0.25)
     }
 }

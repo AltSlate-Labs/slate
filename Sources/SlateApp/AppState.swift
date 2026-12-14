@@ -58,6 +58,7 @@ final class AppState {
     private static let appearanceKey = "slate.appearanceMode"
     private static let recentsKey = "slate.recentPaths"
     private static let fontSizeKey = "slate.fontSize"
+    private static let sidebarWidthKey = "slate.sidebarWidth"
 
     var appearance: AppearanceMode {
         didSet {
@@ -72,6 +73,11 @@ final class AppState {
 
     var workspaceRoot: URL?
     var sidebarVisible: Bool = true
+    var sidebarWidth: CGFloat {
+        didSet {
+            UserDefaults.standard.set(Double(sidebarWidth), forKey: Self.sidebarWidthKey)
+        }
+    }
     var sidebarTab: SidebarTab = .files
 
     // Virtualized sidebar backing data keyed by normalized path String (immune to URL trailing-slash differences)
@@ -90,7 +96,15 @@ final class AppState {
     var isBinaryFile: Bool = false
     var loadError: String?
 
-    var viewMode: ReaderMode = .source
+    var viewMode: ReaderMode = .source {
+        didSet {
+            if viewMode == .preview {
+                hasActivatedPreview = true
+            }
+        }
+    }
+    /// Lazily activates WKWebView only once Preview is actually used (keeps pure-code sessions ~40 MB RAM).
+    var hasActivatedPreview: Bool = false
     var diffLayout: DiffLayout = .unified
     var diffScope: DiffScope = .workingTree
     var wordWrap: Bool = false
@@ -109,6 +123,7 @@ final class AppState {
     var isDiffLoading: Bool = false
 
     var isQuickOpenPresented: Bool = false
+    var quickOpenInitialQuery: String = ""
     var isQuickOpenIndexing: Bool = false
     @ObservationIgnored var quickOpenItems: [QuickOpenItem] = []
     @ObservationIgnored private var quickOpenIndexedRoot: URL?
@@ -118,6 +133,15 @@ final class AppState {
     var findTrigger: Int = 0
     var hunkJumpDelta: Int = 0
     var hunkJumpTrigger: Int = 0
+    var jumpToLineTarget: Int = 0
+    var jumpToLineTrigger: Int = 0
+
+    // Navigation history (⌘[ / ⌘]) & per-file scroll memory
+    @ObservationIgnored private var history: [URL] = []
+    @ObservationIgnored private var historyIndex: Int = -1
+    @ObservationIgnored private var isNavigatingHistory: Bool = false
+    var historyVersion: Int = 0
+    @ObservationIgnored private var savedScrollOffsets: [String: CGPoint] = [:]
 
     private let fileWatcher = FileWatcher()
     private var workspaceTask: Task<Void, Never>?
@@ -150,6 +174,9 @@ final class AppState {
 
         let savedFont = UserDefaults.standard.double(forKey: Self.fontSizeKey)
         self.fontSize = savedFont >= 10 && savedFont <= 24 ? CGFloat(savedFont) : 13.5
+
+        let savedWidth = UserDefaults.standard.double(forKey: Self.sidebarWidthKey)
+        self.sidebarWidth = savedWidth >= 170 && savedWidth <= 420 ? CGFloat(savedWidth) : 232
 
         if let paths = UserDefaults.standard.stringArray(forKey: Self.recentsKey) {
             self.recentURLs = paths
@@ -220,10 +247,97 @@ final class AppState {
         }
     }
 
-    func toggleQuickOpen() {
-        guard workspaceRoot != nil else { return }
-        isQuickOpenPresented.toggle()
-        if isQuickOpenPresented {
+    var canGoBack: Bool {
+        _ = historyVersion
+        return historyIndex > 0
+    }
+
+    var canGoForward: Bool {
+        _ = historyVersion
+        return historyIndex >= 0 && historyIndex + 1 < history.count
+    }
+
+    func goBack() {
+        guard historyIndex > 0 else { return }
+        historyIndex -= 1
+        historyVersion += 1
+        isNavigatingHistory = true
+        selectFile(history[historyIndex])
+        isNavigatingHistory = false
+    }
+
+    func goForward() {
+        guard historyIndex >= 0 && historyIndex + 1 < history.count else { return }
+        historyIndex += 1
+        historyVersion += 1
+        isNavigatingHistory = true
+        selectFile(history[historyIndex])
+        isNavigatingHistory = false
+    }
+
+    func saveScrollOffset(_ origin: CGPoint, for url: URL?) {
+        guard let path = url?.standardizedFileURL.path else { return }
+        if savedScrollOffsets.count > 64 { savedScrollOffsets.removeAll(keepingCapacity: true) }
+        savedScrollOffsets[path] = origin
+    }
+
+    func savedScrollOffset(for url: URL?) -> CGPoint {
+        guard let path = url?.standardizedFileURL.path else { return .zero }
+        return savedScrollOffsets[path] ?? .zero
+    }
+
+    func jumpToLine(_ oneBasedLine: Int) {
+        guard currentFile != nil else { return }
+        if viewMode != .source {
+            setViewMode(.source)
+        }
+        let zeroBased = max(0, min(max(0, lineCount - 1), oneBasedLine - 1))
+        jumpToLineTarget = zeroBased
+        jumpToLineTrigger += 1
+    }
+
+    func stepChangedFile(delta: Int) {
+        let fileChanges = gitChanges.filter { change in
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: change.url.path, isDirectory: &isDir), isDir.boolValue {
+                return false
+            }
+            return true
+        }
+        guard !fileChanges.isEmpty else { return }
+        let curPath = currentFile?.url.standardizedFileURL.path
+        let nextIdx: Int
+        if let cur = curPath, let idx = fileChanges.firstIndex(where: { $0.url.standardizedFileURL.path == cur }) {
+            nextIdx = (idx + delta + fileChanges.count) % fileChanges.count
+        } else {
+            nextIdx = delta >= 0 ? 0 : fileChanges.count - 1
+        }
+        selectFile(fileChanges[nextIdx].url, preferredMode: .diff)
+    }
+
+    func copyCurrentFilePath() {
+        guard let file = currentFile else { return }
+        let filePath = file.url.standardizedFileURL.path
+        let copied: String
+        if let root = workspaceRoot?.standardizedFileURL.path, filePath.hasPrefix(root + "/") {
+            copied = String(filePath.dropFirst(root.count + 1))
+        } else {
+            copied = filePath
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(copied, forType: .string)
+    }
+
+    func toggleQuickOpen(initialQuery: String = "") {
+        guard workspaceRoot != nil || (currentFile != nil && initialQuery.hasPrefix(":")) else { return }
+        if isQuickOpenPresented && quickOpenInitialQuery == initialQuery {
+            isQuickOpenPresented = false
+            return
+        }
+        quickOpenInitialQuery = initialQuery
+        isQuickOpenPresented = true
+        if !initialQuery.hasPrefix(":") {
             ensureQuickOpenIndex()
         }
     }
@@ -358,6 +472,20 @@ final class AppState {
         let info = FileInfo(url: std)
         currentFile = info
         wordWrap = info.defaultWordWrap
+
+        if !isNavigatingHistory {
+            if historyIndex < 0 || history[historyIndex].path != std.path {
+                if historyIndex + 1 < history.count {
+                    history.removeSubrange((historyIndex + 1)...)
+                }
+                history.append(std)
+                if history.count > 60 {
+                    history.removeFirst()
+                }
+                historyIndex = history.count - 1
+                historyVersion += 1
+            }
+        }
 
         if let preferredMode {
             if preferredMode == .preview && !info.supportsPreview {

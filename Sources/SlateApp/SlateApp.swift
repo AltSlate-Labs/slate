@@ -37,6 +37,20 @@ struct SlateApp: App {
                 }
                 .keyboardShortcut("p", modifiers: .command)
                 .disabled(state.workspaceRoot == nil)
+
+                Button("Go to Line…") {
+                    state.toggleQuickOpen(initialQuery: ":")
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(state.currentFile == nil)
+
+                Divider()
+
+                Button("Copy File Path") {
+                    state.copyCurrentFilePath()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(state.currentFile == nil)
             }
 
             CommandGroup(after: .textEditing) {
@@ -87,6 +101,20 @@ struct SlateApp: App {
 
                 Divider()
 
+                Button("Back") {
+                    state.goBack()
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!state.canGoBack)
+
+                Button("Forward") {
+                    state.goForward()
+                }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!state.canGoForward)
+
+                Divider()
+
                 Button("Next Diff Hunk") {
                     state.jumpHunk(delta: 1)
                 }
@@ -98,6 +126,18 @@ struct SlateApp: App {
                 }
                 .keyboardShortcut(.upArrow, modifiers: .command)
                 .disabled(state.viewMode != .diff)
+
+                Button("Next Changed File") {
+                    state.stepChangedFile(delta: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                .disabled(state.gitChangesCount == 0)
+
+                Button("Previous Changed File") {
+                    state.stepChangedFile(delta: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                .disabled(state.gitChangesCount == 0)
 
                 Divider()
 

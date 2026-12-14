@@ -12,12 +12,17 @@ struct CodeReaderView: View {
     let fontSize: CGFloat
     let wordWrap: Bool
     let findTrigger: Int
+    let jumpToLineTarget: Int
+    let jumpToLineTrigger: Int
+    let savedScrollOrigin: (URL?) -> CGPoint
+    let onSaveScrollOrigin: (CGPoint, URL?) -> Void
 
     @State private var isFindVisible = false
     @State private var findQuery = ""
-    @State private var matches: [FindMatch] = []
+    @State private var matches: [TextSearchMatch] = []
     @State private var activeMatchIndex: Int = 0
     @State private var scrollToLineRequest: (line: Int, token: Int) = (0, 0)
+    @State private var highlightedLine: Int?
     @State private var findTask: Task<Void, Never>?
     @FocusState private var findFieldFocused: Bool
 
@@ -33,7 +38,10 @@ struct CodeReaderView: View {
                 wordWrap: wordWrap,
                 matchesByLine: groupedMatchesByLine,
                 activeMatch: activeMatch,
-                scrollToLineRequest: scrollToLineRequest
+                highlightedLine: highlightedLine,
+                scrollToLineRequest: scrollToLineRequest,
+                savedScrollOrigin: savedScrollOrigin,
+                onSaveScrollOrigin: onSaveScrollOrigin
             )
 
             if isFindVisible {
@@ -46,6 +54,13 @@ struct CodeReaderView: View {
             isFindVisible = true
             findFieldFocused = true
             recomputeMatches(jumpToFirst: false)
+        }
+        .onChange(of: jumpToLineTrigger) { _, _ in
+            highlightedLine = jumpToLineTarget
+            scrollToLineRequest = (jumpToLineTarget, scrollToLineRequest.token + 1)
+        }
+        .onChange(of: fileURL) { _, _ in
+            highlightedLine = nil
         }
         .onChange(of: findQuery) { _, _ in
             recomputeMatches(jumpToFirst: true)
@@ -60,12 +75,12 @@ struct CodeReaderView: View {
         }
     }
 
-    private var activeMatch: FindMatch? {
+    private var activeMatch: TextSearchMatch? {
         guard !matches.isEmpty, activeMatchIndex >= 0, activeMatchIndex < matches.count else { return nil }
         return matches[activeMatchIndex]
     }
 
-    private var groupedMatchesByLine: [Int: [FindMatch]] {
+    private var groupedMatchesByLine: [Int: [TextSearchMatch]] {
         guard !matches.isEmpty else { return [:] }
         return Dictionary(grouping: matches, by: \.line)
     }
@@ -159,27 +174,15 @@ struct CodeReaderView: View {
         }
         let targetPayload = payload
         findTask = Task {
-            let found: [FindMatch] = await Task.detached(priority: .userInitiated) {
-                let ns = targetPayload.nsText
-                let total = ns.length
-                let idx = targetPayload.lineIndex
-                var hits: [FindMatch] = []
-                hits.reserveCapacity(64)
-                var searchRange = NSRange(location: 0, length: total)
-                let maxMatches = 3000
-
-                while searchRange.length > 0 && hits.count < maxMatches {
-                    if Task.isCancelled { return [] }
-                    let hit = ns.range(of: q, options: [.caseInsensitive], range: searchRange)
-                    if hit.location == NSNotFound { break }
-                    let line = idx.lineIndex(forUTF16Offset: hit.location)
-                    let lineStart = idx.lineStarts[line]
-                    let col = hit.location - lineStart
-                    hits.append(FindMatch(line: line, utf16LocationInLine: col, utf16Length: hit.length))
-                    let nextLoc = hit.location + max(1, hit.length)
-                    searchRange = NSRange(location: nextLoc, length: max(0, total - nextLoc))
-                }
-                return hits
+            let found: [TextSearchMatch] = await Task.detached(priority: .userInitiated) {
+                FastTextSearch.search(
+                    query: q,
+                    in: targetPayload.text,
+                    nsText: targetPayload.nsText,
+                    lineIndex: targetPayload.lineIndex,
+                    maxMatches: 3000,
+                    isCancelled: { Task.isCancelled }
+                )
             }.value
 
             guard !Task.isCancelled else { return }
@@ -195,12 +198,6 @@ struct CodeReaderView: View {
             }
         }
     }
-}
-
-struct FindMatch: Equatable, Sendable {
-    let line: Int
-    let utf16LocationInLine: Int
-    let utf16Length: Int
 }
 
 // MARK: - 120fps Virtualized AppKit Code Canvas
@@ -232,12 +229,15 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
     let palette: SlatePalette
     let fontSize: CGFloat
     let wordWrap: Bool
-    let matchesByLine: [Int: [FindMatch]]
-    let activeMatch: FindMatch?
+    let matchesByLine: [Int: [TextSearchMatch]]
+    let activeMatch: TextSearchMatch?
+    let highlightedLine: Int?
     let scrollToLineRequest: (line: Int, token: Int)
+    let savedScrollOrigin: (URL?) -> CGPoint
+    let onSaveScrollOrigin: (CGPoint, URL?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(savedScrollOrigin: savedScrollOrigin, onSaveScrollOrigin: onSaveScrollOrigin)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
@@ -293,6 +293,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             wordWrap: wordWrap,
             matchesByLine: matchesByLine,
             activeMatch: activeMatch,
+            highlightedLine: highlightedLine,
             scrollToLineRequest: scrollToLineRequest
         )
     }
@@ -306,6 +307,9 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         weak var tableView: SelectableCodeTableView?
 
+        let savedScrollOrigin: (URL?) -> CGPoint
+        let onSaveScrollOrigin: (CGPoint, URL?) -> Void
+
         private var payload: DocumentPayload = .empty
         private var lastPayloadFileURL: URL?
         private var lastDocumentVersion: Int = -1
@@ -313,22 +317,21 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
         private var lastPaletteMode: AppearanceMode?
         private var lastFontSize: CGFloat = 0
         private var lastWordWrap: Bool?
-        private var lastMatchesKey: Int = 0
         private var lastScrollToken: Int = 0
         private var lastWrapWidth: CGFloat = 0
+        private var lastScrollOriginX: CGFloat = 0
 
         var language: Language = .plain
         var palette: SlatePalette = .day
         var fontSize: CGFloat = 13.5
         var wordWrap: Bool = false
-        var matchesByLine: [Int: [FindMatch]] = [:]
-        var activeMatch: FindMatch?
+        var matchesByLine: [Int: [TextSearchMatch]] = [:]
+        var activeMatch: TextSearchMatch?
+        var highlightedLine: Int?
 
-        // Optional wrapped visual rows (empty when unwrapped -> 1:1 with payload.lineIndex!)
         private var wrappedRows: [VisualLine] = []
         private var usesWrappedRows: Bool { wordWrap && !wrappedRows.isEmpty }
 
-        // Character-accurate selection state
         var selectionAnchor: TextCursor?
         var selectionHead: TextCursor?
 
@@ -339,6 +342,12 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
 
         let renderCache = CodeRenderCache()
         private var clipFrameObserver: NSObjectProtocol?
+        private var clipBoundsObserver: NSObjectProtocol?
+
+        init(savedScrollOrigin: @escaping (URL?) -> CGPoint, onSaveScrollOrigin: @escaping (CGPoint, URL?) -> Void) {
+            self.savedScrollOrigin = savedScrollOrigin
+            self.onSaveScrollOrigin = onSaveScrollOrigin
+        }
 
         var rowCount: Int {
             usesWrappedRows ? wrappedRows.count : payload.lineIndex.lineCount
@@ -357,6 +366,10 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             gutterWidth + 14
         }
 
+        var currentScrollOriginX: CGFloat {
+            max(0, scrollView?.contentView.bounds.minX ?? 0)
+        }
+
         func attach(scrollView: NSScrollView, tableView: SelectableCodeTableView) {
             self.scrollView = scrollView
             self.tableView = tableView
@@ -371,11 +384,48 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
                     self?.handleClipResize()
                 }
             }
+
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            clipBoundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleScrollBoundsChanged()
+                }
+            }
         }
 
         func detach() {
             if let obs = clipFrameObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = clipBoundsObserver { NotificationCenter.default.removeObserver(obs) }
             clipFrameObserver = nil
+            clipBoundsObserver = nil
+        }
+
+        private func handleScrollBoundsChanged() {
+            guard let scrollView else { return }
+            let origin = scrollView.contentView.bounds.origin
+            onSaveScrollOrigin(origin, lastPayloadFileURL)
+            let newX = max(0, origin.x)
+            if abs(newX - lastScrollOriginX) > 0.25 {
+                lastScrollOriginX = newX
+                // Repaint visible cells so the sticky gutter glides smoothly along the left edge
+                updateVisibleStickyGutter(scrollX: newX)
+            }
+        }
+
+        private func updateVisibleStickyGutter(scrollX: CGFloat) {
+            guard let tableView else { return }
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.length > 0 else { return }
+            for r in visible.location..<(visible.location + visible.length) where r < rowCount {
+                if let cell = tableView.view(atColumn: 0, row: r, makeIfNecessary: false) as? CodeRowCellView {
+                    cell.scrollOriginX = scrollX
+                    cell.needsDisplay = true
+                }
+            }
         }
 
         private func handleClipResize() {
@@ -399,8 +449,9 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             palette: SlatePalette,
             fontSize: CGFloat,
             wordWrap: Bool,
-            matchesByLine: [Int: [FindMatch]],
-            activeMatch: FindMatch?,
+            matchesByLine: [Int: [TextSearchMatch]],
+            activeMatch: TextSearchMatch?,
+            highlightedLine: Int?,
             scrollToLineRequest: (line: Int, token: Int)
         ) {
             guard let scrollView, let tableView else { return }
@@ -410,7 +461,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             let contentChanged = payloadMatchesFile && ((documentVersion != lastDocumentVersion) || fileChanged || (language != lastLanguage))
             let styleChanged = (palette.mode != lastPaletteMode) || (abs(fontSize - lastFontSize) > 0.01)
             let wrapChanged = (wordWrap != lastWordWrap)
-            let matchesChanged = (self.matchesByLine != matchesByLine) || (self.activeMatch != activeMatch)
+            let overlaysChanged = (self.matchesByLine != matchesByLine) || (self.activeMatch != activeMatch) || (self.highlightedLine != highlightedLine)
 
             self.language = language
             self.palette = palette
@@ -418,6 +469,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             self.wordWrap = wordWrap
             self.matchesByLine = matchesByLine
             self.activeMatch = activeMatch
+            self.highlightedLine = highlightedLine
 
             if styleChanged {
                 scrollView.backgroundColor = palette.canvas.nsColor
@@ -425,7 +477,17 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             }
 
             if contentChanged || styleChanged || wrapChanged {
-                let savedOrigin = fileChanged ? .zero : scrollView.contentView.bounds.origin
+                // Save previous file's scroll offset before switching
+                if fileChanged && lastPayloadFileURL != nil {
+                    onSaveScrollOrigin(scrollView.contentView.bounds.origin, lastPayloadFileURL)
+                }
+                let targetOrigin: CGPoint
+                if fileChanged {
+                    targetOrigin = savedScrollOrigin(payload.fileURL)
+                } else {
+                    targetOrigin = scrollView.contentView.bounds.origin
+                }
+
                 if contentChanged {
                     self.payload = payload
                     self.lastPayloadFileURL = payload.fileURL
@@ -453,14 +515,10 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
                 updateColumnWidth()
                 tableView.reloadData()
 
-                if fileChanged {
-                    scrollView.contentView.scroll(to: .zero)
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
-                } else {
-                    scrollView.contentView.scroll(to: savedOrigin)
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
-                }
-            } else if matchesChanged {
+                scrollView.contentView.scroll(to: targetOrigin)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                lastScrollOriginX = max(0, scrollView.contentView.bounds.minX)
+            } else if overlaysChanged {
                 redrawVisibleCells()
             }
 
@@ -468,7 +526,6 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
                 lastScrollToken = scrollToLineRequest.token
                 scrollToSourceLine(scrollToLineRequest.line)
             }
-            _ = lastMatchesKey
         }
 
         private func updateColumnWidth() {
@@ -478,7 +535,6 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             if wordWrap {
                 desired = clipW
             } else {
-                // O(1) horizontal scroll width from precomputed maxLineLength
                 let cappedChars = min(payload.lineIndex.maxLineLength, 2000)
                 let contentW = codeOriginX + CGFloat(cappedChars) * renderCache.charWidth + 64
                 desired = max(clipW, ceil(contentW))
@@ -495,7 +551,6 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             let idx = payload.lineIndex
             let count = idx.lineCount
 
-            // For huge files (> 30k lines), keep 1:1 rows so wrap stays O(1) instant
             guard count <= 30_000 else {
                 wrappedRows.removeAll(keepingCapacity: false)
                 return
@@ -566,7 +621,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             }
         }
 
-        // MARK: - Selection & Copy
+        // MARK: - Pixel-Exact CoreText Selection & Copy
 
         func cursor(at point: NSPoint) -> TextCursor? {
             guard let tableView, rowCount > 0 else { return nil }
@@ -574,9 +629,16 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             if r < 0 {
                 r = point.y < 0 ? 0 : rowCount - 1
             }
-            let text = displayText(forRow: r)
+            let vl = visualLine(forRow: r)
+            let (ctLine, lineLen) = renderCache.renderedSegment(for: vl)
             let dx = max(0, point.x - codeOriginX)
-            let col = min(text.utf16.count, max(0, Int(round(dx / max(1, renderCache.charWidth)))))
+            let col: Int
+            if let ctLine, lineLen > 0 {
+                let rawIdx = CTLineGetStringIndexForPosition(ctLine, CGPoint(x: dx, y: 0))
+                col = rawIdx == kCFNotFound ? lineLen : min(lineLen, max(0, rawIdx))
+            } else {
+                col = 0
+            }
             return TextCursor(row: r, col: col)
         }
 
@@ -657,15 +719,17 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             cell.visualLine = vl
             cell.gutterWidth = gutterWidth
             cell.codeOriginX = codeOriginX
+            cell.scrollOriginX = currentScrollOriginX
             cell.palette = palette
             cell.renderCache = renderCache
-            cell.selectionRange = selectionRangeInRow(row: row, displayLength: nil)
+            cell.selectionRange = selectionRangeInRow(row: row)
             cell.lineMatches = matchesByLine[vl.sourceLine] ?? []
             cell.activeMatch = (activeMatch?.line == vl.sourceLine) ? activeMatch : nil
+            cell.isJumpHighlighted = (highlightedLine == vl.sourceLine)
             cell.needsDisplay = true
         }
 
-        private func selectionRangeInRow(row: Int, displayLength: Int?) -> (startCol: Int, endCol: Int?)? {
+        private func selectionRangeInRow(row: Int) -> (startCol: Int, endCol: Int?)? {
             guard let sel = normalizedSelection else { return nil }
             if row < sel.start.row || row > sel.end.row { return nil }
             let startCol = (row == sel.start.row) ? sel.start.col : 0
@@ -756,7 +820,6 @@ private final class CodeRenderCache {
     private var tokenColors: [TokenKind: NSColor] = [:]
     private var scratchUTF16 = [UInt16](repeating: 0, count: SyntaxHighlighter.maxTokenizedLineUnits)
 
-    // Cache pre-shaped CoreText CTLines (keyed by sourceLine)
     private var lineCache: [Int: CachedCodeLine] = [:]
     private var cachedChunks: Set<Int> = []
     private let maxCachedChunks = 8
@@ -805,7 +868,6 @@ private final class CodeRenderCache {
         if vl.offsetInLine == 0 && vl.range.length == payload.lineIndex.utf16Range(forLine: vl.sourceLine).length {
             return (full.length > 0 ? full.ctLine : nil, full.length)
         }
-        // Wrapped sub-segment
         let start = min(vl.offsetInLine, full.length)
         let len = min(vl.range.length, max(0, full.length - start))
         guard len > 0 else { return (nil, 0) }
@@ -902,18 +964,20 @@ private final class CodeRenderCache {
     }
 }
 
-// MARK: - Direct-Drawn CoreText Code Row Cell
+// MARK: - Direct-Drawn CoreText Code Row Cell (with Sticky Gutter + Pixel-Exact Unicode Selection)
 
 private final class CodeRowCellView: NSView {
     var rowIndex: Int = 0
     var visualLine = VisualLine(sourceLine: 0, range: NSRange(location: 0, length: 0), offsetInLine: 0, isFirstSegment: true)
     var gutterWidth: CGFloat = 52
     var codeOriginX: CGFloat = 66
+    var scrollOriginX: CGFloat = 0
     var palette: SlatePalette = .day
     weak var renderCache: CodeRenderCache?
     var selectionRange: (startCol: Int, endCol: Int?)?
-    var lineMatches: [FindMatch] = []
-    var activeMatch: FindMatch?
+    var lineMatches: [TextSearchMatch] = []
+    var activeMatch: TextSearchMatch?
+    var isJumpHighlighted: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -923,59 +987,92 @@ private final class CodeRowCellView: NSView {
         palette.canvas.nsColor.setFill()
         bounds.fill()
 
-        palette.subtleBorder.nsColor.setFill()
-        NSRect(x: gutterWidth, y: 0, width: 1, height: bounds.height).fill()
-
-        if visualLine.isFirstSegment {
-            let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
-            let numRect = NSRect(x: 4, y: numY, width: gutterWidth - 14, height: bounds.height)
-            ("\(visualLine.sourceLine + 1)" as NSString).draw(in: numRect, withAttributes: cache.numAttrs)
+        if isJumpHighlighted {
+            palette.accentSoft.nsColor.setFill()
+            bounds.fill()
         }
 
         let (ctLine, lineLen) = cache.renderedSegment(for: visualLine)
         let cw = cache.charWidth
+        let stickyGutterX = max(0, scrollOriginX)
+        let codeClipMinX = stickyGutterX + gutterWidth + 1
 
-        if !lineMatches.isEmpty {
-            let segStart = visualLine.offsetInLine
-            let segEnd = segStart + lineLen
-            for m in lineMatches {
-                let mStart = m.utf16LocationInLine
-                let mEnd = mStart + m.utf16Length
-                let overlapStart = max(segStart, mStart)
-                let overlapEnd = min(segEnd, mEnd)
-                if overlapEnd > overlapStart {
-                    let x = codeOriginX + CGFloat(overlapStart - segStart) * cw
-                    let w = CGFloat(overlapEnd - overlapStart) * cw
-                    let rect = NSRect(x: x, y: 1, width: max(4, w), height: bounds.height - 2)
-                    let isCurrent = (m == activeMatch)
-                    let color = isCurrent
-                        ? palette.accent.nsColor.withAlphaComponent(0.45)
-                        : palette.accent.nsColor.withAlphaComponent(0.20)
-                    color.setFill()
-                    NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
+        // 1. Draw code, selection & find pills clipped to the right of the sticky gutter
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.clip(to: NSRect(x: codeClipMinX, y: 0, width: max(0, bounds.width - codeClipMinX), height: bounds.height))
+
+            if !lineMatches.isEmpty {
+                let segStart = visualLine.offsetInLine
+                let segEnd = segStart + lineLen
+                for m in lineMatches {
+                    let mStart = m.utf16LocationInLine
+                    let mEnd = mStart + m.utf16Length
+                    let overlapStart = max(segStart, mStart)
+                    let overlapEnd = min(segEnd, mEnd)
+                    if overlapEnd > overlapStart {
+                        let startOffset = xOffset(forCharIndex: overlapStart - segStart, ctLine: ctLine, fallbackCharWidth: cw)
+                        let endOffset = xOffset(forCharIndex: overlapEnd - segStart, ctLine: ctLine, fallbackCharWidth: cw)
+                        let rect = NSRect(x: codeOriginX + startOffset, y: 1, width: max(4, endOffset - startOffset), height: bounds.height - 2)
+                        let isCurrent = (m == activeMatch)
+                        let color = isCurrent
+                            ? palette.accent.nsColor.withAlphaComponent(0.45)
+                            : palette.accent.nsColor.withAlphaComponent(0.20)
+                        color.setFill()
+                        NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
+                    }
                 }
             }
-        }
 
-        if let sel = selectionRange {
-            let startCol = min(sel.startCol, lineLen)
-            let endCol = min(sel.endCol ?? (lineLen + 1), lineLen + 1)
-            if endCol > startCol {
-                let x = codeOriginX + CGFloat(startCol) * cw
-                let w: CGFloat = (sel.endCol == nil) ? max(cw, bounds.width - x) : CGFloat(endCol - startCol) * cw
-                let selRect = NSRect(x: x, y: 0, width: w, height: bounds.height)
-                palette.selectionRow.nsColor.withAlphaComponent(0.32).setFill()
-                selRect.fill()
+            if let sel = selectionRange {
+                let startCol = min(sel.startCol, lineLen)
+                let startX = codeOriginX + xOffset(forCharIndex: startCol, ctLine: ctLine, fallbackCharWidth: cw)
+                let width: CGFloat
+                if let endColRaw = sel.endCol {
+                    let endCol = min(endColRaw, lineLen)
+                    let endX = codeOriginX + xOffset(forCharIndex: endCol, ctLine: ctLine, fallbackCharWidth: cw)
+                    width = max(0, endX - startX)
+                } else {
+                    width = max(cw, bounds.width - startX)
+                }
+                if width > 0 {
+                    palette.selectionRow.nsColor.withAlphaComponent(0.35).setFill()
+                    NSRect(x: startX, y: 0, width: width, height: bounds.height).fill()
+                }
             }
-        }
 
-        if let ctLine, let ctx = NSGraphicsContext.current?.cgContext {
-            let baselineY = floor((bounds.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
-            ctx.saveGState()
-            ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-            ctx.textPosition = CGPoint(x: codeOriginX, y: baselineY)
-            CTLineDraw(ctLine, ctx)
+            if let ctLine {
+                let baselineY = floor((bounds.height - cache.codeFont.pointSize) * 0.5 + cache.fontAscent)
+                ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+                ctx.textPosition = CGPoint(x: codeOriginX, y: baselineY)
+                CTLineDraw(ctLine, ctx)
+            }
+
             ctx.restoreGState()
         }
+
+        // 2. Draw sticky line-number gutter anchored at `stickyGutterX` on top
+        (isJumpHighlighted ? palette.canvas.nsColor.blended(withFraction: 0.12, of: palette.accent.nsColor) ?? palette.canvas.nsColor : palette.canvas.nsColor).setFill()
+        NSRect(x: stickyGutterX, y: 0, width: gutterWidth, height: bounds.height).fill()
+
+        if isJumpHighlighted {
+            palette.accent.nsColor.setFill()
+            NSRect(x: stickyGutterX, y: 0, width: 2.5, height: bounds.height).fill()
+        }
+
+        palette.subtleBorder.nsColor.setFill()
+        NSRect(x: stickyGutterX + gutterWidth, y: 0, width: 1, height: bounds.height).fill()
+
+        if visualLine.isFirstSegment {
+            let numY = (bounds.height - cache.numFont.pointSize - 2) * 0.5
+            let numRect = NSRect(x: stickyGutterX + 4, y: numY, width: gutterWidth - 14, height: bounds.height)
+            ("\(visualLine.sourceLine + 1)" as NSString).draw(in: numRect, withAttributes: cache.numAttrs)
+        }
+    }
+
+    @inline(__always)
+    private func xOffset(forCharIndex idx: Int, ctLine: CTLine?, fallbackCharWidth: CGFloat) -> CGFloat {
+        guard let ctLine, idx > 0 else { return 0 }
+        return CTLineGetOffsetForStringIndex(ctLine, idx, nil)
     }
 }
