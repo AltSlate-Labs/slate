@@ -1,0 +1,982 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slate — Minimal macOS Reader by AltSlate Labs</title>
+<meta name="description" content="A minimal, high-performance native macOS reader by AltSlate Labs — strictly for reading code, HTML, and Markdown, with live Preview mode, Git Diff, and Day/Night mode.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #fafafa;
+    --raised: #f4f4f4;
+    --ink: #0a0a0a;
+    --ink-2: #525252;
+    --ink-3: #737373;
+    --border: #e5e5e5;
+    --border-strong: #d4d4d4;
+    --inv-bg: #0a0a0a;
+    --inv-ink: #ffffff;
+    --shadow: 0 20px 60px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.06);
+    --diff-add-bg: #f0f0f0;
+    --diff-del-bg: #f7f7f7;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color-scheme: light dark;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0a0a0a;
+      --surface: #111111;
+      --raised: #181818;
+      --ink: #fafafa;
+      --ink-2: #a3a3a3;
+      --ink-3: #737373;
+      --border: #242424;
+      --border-strong: #363636;
+      --inv-bg: #fafafa;
+      --inv-ink: #0a0a0a;
+      --shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+      --diff-add-bg: #171717;
+      --diff-del-bg: #121212;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0a0a0a;
+    --surface: #111111;
+    --raised: #181818;
+    --ink: #fafafa;
+    --ink-2: #a3a3a3;
+    --ink-3: #737373;
+    --border: #242424;
+    --border-strong: #363636;
+    --inv-bg: #fafafa;
+    --inv-ink: #0a0a0a;
+    --shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+    --diff-add-bg: #171717;
+    --diff-del-bg: #121212;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  a { color: inherit; text-decoration: none; }
+  code, pre, kbd { font-family: var(--font-mono); }
+
+  .wrap {
+    max-width: 1020px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Header */
+  header.site {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    backdrop-filter: saturate(160%) blur(12px);
+    -webkit-backdrop-filter: saturate(160%) blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  header.site .wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 60px;
+    gap: 16px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    font-size: 15px;
+  }
+  .brand img {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    display: block;
+  }
+  .brand .sep {
+    color: var(--ink-3);
+    font-weight: 400;
+  }
+  .brand .org {
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+  nav.top {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    font-size: 14px;
+  }
+  nav.top a {
+    color: var(--ink-2);
+    transition: color 120ms ease;
+  }
+  nav.top a:hover { color: var(--ink); }
+
+  .theme-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font: 500 12px/1 var(--font-mono);
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .theme-btn:hover { background: var(--raised); }
+
+  .gh-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--inv-bg);
+    color: var(--inv-ink) !important;
+    font-weight: 600;
+    font-size: 13px;
+    transition: opacity 120ms ease;
+  }
+  .gh-link:hover { opacity: 0.85; }
+
+  @media (max-width: 680px) {
+    nav.top a.hide-sm { display: none; }
+    .brand .sep, .brand .org { display: none; }
+  }
+
+  /* Hero */
+  .hero {
+    padding: 76px 0 56px;
+    text-align: center;
+    border-bottom: 1px solid var(--border);
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    font: 500 11px/1 var(--font-mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    margin-bottom: 22px;
+  }
+  .eyebrow .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ink);
+  }
+  .hero h1 {
+    margin: 0 auto 18px;
+    max-width: 14ch;
+    font-size: clamp(40px, 7vw, 68px);
+    line-height: 1.02;
+    letter-spacing: -0.04em;
+    font-weight: 700;
+  }
+  .hero p.lede {
+    margin: 0 auto 28px;
+    max-width: 56ch;
+    font-size: clamp(16px, 2vw, 19px);
+    color: var(--ink-2);
+    line-height: 1.55;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 30px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font: 500 12px/1 var(--font-mono);
+    color: var(--ink-2);
+  }
+  .chip strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 12px;
+    margin-bottom: 52px;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 20px;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    transition: background 120ms ease, opacity 120ms ease;
+  }
+  .btn:hover { background: var(--raised); }
+  .btn.primary {
+    background: var(--inv-bg);
+    color: var(--inv-ink);
+    border-color: var(--inv-bg);
+  }
+  .btn.primary:hover { opacity: 0.86; }
+
+  /* Interactive Window Preview */
+  .window {
+    text-align: left;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .win-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--raised);
+    flex-wrap: wrap;
+  }
+  .win-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .dots {
+    display: inline-flex;
+    gap: 6px;
+  }
+  .dots span {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+  }
+  .win-path {
+    font: 500 12px/1 var(--font-mono);
+    color: var(--ink-2);
+  }
+  .win-tabs {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .win-tab {
+    border: 0;
+    background: transparent;
+    color: var(--ink-2);
+    font: 500 12px/1 var(--font-mono);
+    padding: 6px 11px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .win-tab[aria-selected="true"] {
+    background: var(--inv-bg);
+    color: var(--inv-ink);
+  }
+
+  .win-body {
+    display: grid;
+    grid-template-columns: 200px 1fr;
+    min-height: 290px;
+    background: var(--bg);
+  }
+  @media (max-width: 720px) {
+    .win-body { grid-template-columns: 1fr; }
+    .win-sidebar { display: none; }
+  }
+  .win-sidebar {
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+    padding: 12px 10px;
+    font: 400 12px/1.7 var(--font-mono);
+    color: var(--ink-2);
+  }
+  .win-sidebar .dir {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    padding: 0 8px 6px;
+  }
+  .win-file {
+    display: flex;
+    justify-content: space-between;
+    padding: 3px 8px;
+    border-radius: 5px;
+  }
+  .win-file.active {
+    background: var(--raised);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .win-file .git-m {
+    color: var(--ink-3);
+    font-size: 11px;
+  }
+  .win-pane {
+    padding: 16px 20px;
+    overflow-x: auto;
+    font: 400 13px/1.7 var(--font-mono);
+  }
+  .win-pane[hidden] { display: none; }
+
+  .code-line {
+    display: grid;
+    grid-template-columns: 36px 1fr;
+    gap: 12px;
+    white-space: pre;
+  }
+  .ln {
+    color: var(--ink-3);
+    text-align: right;
+    user-select: none;
+  }
+  .kw { font-weight: 700; color: var(--ink); }
+  .cm { color: var(--ink-3); font-style: italic; }
+  .str { color: var(--ink-2); }
+
+  .md-preview {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.65;
+    max-width: 62ch;
+  }
+  .md-preview h3 {
+    margin: 0 0 8px;
+    font-size: 20px;
+    letter-spacing: -0.02em;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+  .md-preview p { margin: 0 0 12px; color: var(--ink-2); }
+  .md-preview ul { margin: 0; padding-left: 18px; color: var(--ink); }
+  .md-preview li { margin: 4px 0; }
+  .md-preview code {
+    font-size: 12px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+
+  .diff-line {
+    display: grid;
+    grid-template-columns: 32px 32px 18px 1fr;
+    gap: 8px;
+    padding: 0 8px;
+    margin: 0 -8px;
+    white-space: pre;
+  }
+  .diff-line.add { background: var(--diff-add-bg); font-weight: 600; }
+  .diff-line.del { background: var(--diff-del-bg); color: var(--ink-2); text-decoration: line-through; text-decoration-color: var(--ink-3); }
+  .diff-hunk {
+    color: var(--ink-3);
+    padding: 4px 0;
+    border-bottom: 1px dashed var(--border);
+    margin-bottom: 6px;
+  }
+
+  /* Metrics Band */
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    border-bottom: 1px solid var(--border);
+  }
+  @media (max-width: 760px) {
+    .metrics { grid-template-columns: repeat(2, 1fr); }
+  }
+  .metric {
+    padding: 28px 20px;
+    border-right: 1px solid var(--border);
+  }
+  .metric:last-child { border-right: 0; }
+  @media (max-width: 760px) {
+    .metric:nth-child(2n) { border-right: 0; }
+    .metric:nth-child(1), .metric:nth-child(2) { border-bottom: 1px solid var(--border); }
+  }
+  .metric .val {
+    font: 700 28px/1.1 var(--font-mono);
+    letter-spacing: -0.03em;
+    margin-bottom: 6px;
+  }
+  .metric .lbl {
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  /* Sections */
+  section.block {
+    padding: 64px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 28px;
+    flex-wrap: wrap;
+  }
+  .sec-kicker {
+    font: 500 11px/1 var(--font-mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    margin-bottom: 8px;
+  }
+  h2 {
+    margin: 0;
+    font-size: clamp(24px, 3vw, 32px);
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+  }
+  .sec-sub {
+    margin: 8px 0 0;
+    color: var(--ink-2);
+    max-width: 60ch;
+    font-size: 15px;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+  }
+  @media (max-width: 720px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  .card {
+    padding: 24px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .card .tag {
+    display: inline-block;
+    font: 500 11px/1 var(--font-mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    padding: 4px 8px;
+    border-radius: 4px;
+    margin-bottom: 14px;
+  }
+  .card h3 {
+    margin: 0 0 8px;
+    font-size: 18px;
+    letter-spacing: -0.02em;
+  }
+  .card p {
+    margin: 0;
+    font-size: 14px;
+    color: var(--ink-2);
+    line-height: 1.6;
+  }
+
+  /* Engine list */
+  .spec-list {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  .spec-row {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 16px;
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+  }
+  .spec-row:last-child { border-bottom: 0; }
+  .spec-row strong {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .spec-row span { color: var(--ink-2); }
+  @media (max-width: 680px) {
+    .spec-row { grid-template-columns: 1fr; gap: 4px; }
+  }
+
+  /* Shortcuts */
+  .kbd-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 24px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 24px;
+    background: var(--surface);
+  }
+  @media (max-width: 680px) {
+    .kbd-grid { grid-template-columns: 1fr; }
+  }
+  .kbd-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+  }
+  .kbd-item:nth-last-child(-n+2) { border-bottom: 0; }
+  @media (max-width: 680px) {
+    .kbd-item:nth-last-child(2) { border-bottom: 1px solid var(--border); }
+  }
+  .kbd-item span { color: var(--ink-2); }
+  kbd {
+    padding: 3px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    font-size: 12px;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  /* Install code block */
+  .codebox {
+    position: relative;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .codebox-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--raised);
+    font: 500 12px/1 var(--font-mono);
+    color: var(--ink-2);
+  }
+  .copy-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--ink);
+    border-radius: 5px;
+    padding: 4px 10px;
+    font: 500 12px/1 var(--font-mono);
+    cursor: pointer;
+  }
+  .copy-btn:hover { background: var(--surface); }
+  .codebox pre {
+    margin: 0;
+    padding: 18px 20px;
+    overflow-x: auto;
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  .codebox .prompt { color: var(--ink-3); user-select: none; }
+
+  /* Footer */
+  footer {
+    padding: 36px 0 48px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  footer .wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  footer .links {
+    display: flex;
+    gap: 18px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  footer a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+</style>
+</head>
+<body>
+
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <img src="icon.svg" alt="Slate icon">
+      <span>Slate</span>
+      <span class="sep">/</span>
+      <span class="org">AltSlate Labs</span>
+    </a>
+    <nav class="top">
+      <a class="hide-sm" href="#features">Features</a>
+      <a class="hide-sm" href="#engine">Engine</a>
+      <a class="hide-sm" href="#shortcuts">Shortcuts</a>
+      <a class="hide-sm" href="#install">Install</a>
+      <button class="theme-btn" id="theme-toggle" type="button" aria-label="Toggle Day or Night mode">
+        <span id="theme-label">Day / Night</span>
+      </button>
+      <a class="gh-link" href="https://github.com/AltSlate-Labs/slate" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap">
+      <div class="eyebrow"><span class="dot"></span>AltSlate Labs</div>
+      <h1>Read code, HTML &amp; Markdown. Nothing else.</h1>
+      <p class="lede">
+        A minimal, native macOS reader built in pure Swift&nbsp;6 and CoreText.
+        Instant on 50,000-line files, live Preview mode, Unified &amp; Split Git Diff,
+        and crisp Day / Night mode.
+      </p>
+
+      <div class="chips">
+        <span class="chip"><strong>macOS</strong> 14+</span>
+        <span class="chip"><strong>Swift 6</strong> AppKit + CoreText</span>
+        <span class="chip"><strong>Deps</strong> 0</span>
+        <span class="chip"><strong>License</strong> MIT</span>
+      </div>
+
+      <div class="actions">
+        <a class="btn primary" href="#install">Build &amp; Install</a>
+        <a class="btn" href="https://github.com/AltSlate-Labs/slate" target="_blank" rel="noopener">View Source on GitHub</a>
+      </div>
+
+      <div class="window" aria-label="Slate interactive preview">
+        <div class="win-bar">
+          <div class="win-left">
+            <div class="dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <span class="win-path" id="win-path">Sources/SlateCore/SyntaxHighlighter.swift</span>
+          </div>
+          <div class="win-tabs" role="tablist" aria-label="Slate modes">
+            <button class="win-tab" role="tab" aria-selected="true" data-mode="source" type="button">⌘1 Source</button>
+            <button class="win-tab" role="tab" aria-selected="false" data-mode="preview" type="button">⌘2 Preview</button>
+            <button class="win-tab" role="tab" aria-selected="false" data-mode="diff" type="button">⌘3 Git Diff</button>
+          </div>
+        </div>
+        <div class="win-body">
+          <aside class="win-sidebar" aria-hidden="true">
+            <div class="dir">slate</div>
+            <div class="win-file"><span>Package.swift</span></div>
+            <div class="win-file"><span>README.md</span></div>
+            <div class="win-file active"><span>SyntaxHighlighter.swift</span><span class="git-m">M</span></div>
+            <div class="win-file"><span>CodeReaderView.swift</span><span class="git-m">M</span></div>
+            <div class="win-file"><span>FastTextSearch.swift</span></div>
+            <div class="win-file"><span>MarkdownRenderer.swift</span></div>
+            <div class="win-file"><span>DiffParser.swift</span></div>
+          </aside>
+
+          <div class="win-pane" id="pane-source" role="tabpanel">
+<div class="code-line"><span class="ln">1</span><span><span class="cm">// Zero-copy mmap UTF-8 scanner with FNV-1a keyword lookup</span></span></div>
+<div class="code-line"><span class="ln">2</span><span><span class="kw">public final class</span> LineIndex: @unchecked Sendable {</span></div>
+<div class="code-line"><span class="ln">3</span><span>    <span class="kw">public let</span> bytes: Data</span></div>
+<div class="code-line"><span class="ln">4</span><span>    <span class="kw">public let</span> lineStarts: [Int]</span></div>
+<div class="code-line"><span class="ln">5</span><span></span></div>
+<div class="code-line"><span class="ln">6</span><span>    <span class="kw">public init</span>(mappedFile url: URL) <span class="kw">throws</span> {</span></div>
+<div class="code-line"><span class="ln">7</span><span>        <span class="kw">self</span>.bytes = <span class="kw">try</span> Data(contentsOf: url, options: .mappedIfSafe)</span></div>
+<div class="code-line"><span class="ln">8</span><span>        <span class="kw">self</span>.lineStarts = <span class="kw">Self</span>.scanNewlinesSWAR(bytes)</span></div>
+<div class="code-line"><span class="ln">9</span><span>    }</span></div>
+<div class="code-line"><span class="ln">10</span><span>}</span></div>
+          </div>
+
+          <div class="win-pane" id="pane-preview" role="tabpanel" hidden>
+            <div class="md-preview">
+              <h3>Slate — Live Markdown &amp; HTML Preview</h3>
+              <p>
+                Markdown renders natively with GFM tables, task lists, GitHub alerts,
+                syntax-highlighted fenced blocks, and relative local images. HTML files
+                load directly via <code>WKWebView</code> with automatic reload on save.
+              </p>
+              <ul>
+                <li>Zero temporary files written to disk</li>
+                <li>Live FSEvents watcher reloads on every save</li>
+                <li>Calibrated Day &amp; Night stylesheets stay in sync with <code>⇧⌘D</code></li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="win-pane" id="pane-diff" role="tabpanel" hidden>
+            <div class="diff-hunk">@@ -41,6 +41,7 @@ public struct SyntaxHighlighter</div>
+            <div class="diff-line"><span>41</span><span>41</span><span> </span><span>    func tokenizeLine(_ slice: UnsafeBufferPointer&lt;UInt8&gt;) -&gt; [TokenSpan] {</span></div>
+            <div class="diff-line del"><span>42</span><span></span><span>-</span><span>        let word = String(decoding: slice[start..&lt;end], as: UTF8.self)</span></div>
+            <div class="diff-line del"><span>43</span><span></span><span>-</span><span>        if keywords.contains(word) { emit(.keyword) }</span></div>
+            <div class="diff-line add"><span></span><span>42</span><span>+</span><span>        let hash = fnv1a64(slice, start..&lt;end)</span></div>
+            <div class="diff-line add"><span></span><span>43</span><span>+</span><span>        if keywordHashes.contains(hash) { emit(.keyword) }</span></div>
+            <div class="diff-line"><span>44</span><span>44</span><span> </span><span>    }</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="metrics" aria-label="Measured performance">
+    <div class="metric">
+      <div class="val">5.47 ms</div>
+      <div class="lbl">50,000-line mmap index, syntax state &amp; first viewport</div>
+    </div>
+    <div class="metric">
+      <div class="val">2.0 ms</div>
+      <div class="lbl">Full-file UTF-8 search across 50,000 lines</div>
+    </div>
+    <div class="metric">
+      <div class="val">120 fps</div>
+      <div class="lbl">Virtualized CoreText canvas with sticky gutters</div>
+    </div>
+    <div class="metric">
+      <div class="val">0 deps</div>
+      <div class="lbl">Pure Swift 6, AppKit, CoreText &amp; WebKit</div>
+    </div>
+  </section>
+
+  <section class="block" id="features">
+    <div class="wrap">
+      <div class="sec-kicker">Scope</div>
+      <div class="sec-head">
+        <div>
+          <h2>Built strictly for reading.</h2>
+          <p class="sec-sub">No plugin market, no embedded terminal, no editor bloat. Four focused surfaces tuned for speed and legibility.</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <article class="card">
+          <span class="tag">⌘1 · Source</span>
+          <h3>Code, HTML &amp; Markdown Reader</h3>
+          <p>Custom virtualized AppKit canvas drawing per-line CoreText <code>CTLine</code> runs and glyph-drawn line numbers. Opens massive files and directories without stalling the UI.</p>
+        </article>
+        <article class="card">
+          <span class="tag">⌘2 · Preview</span>
+          <h3>Live HTML &amp; Markdown Preview</h3>
+          <p>GFM Markdown (tables, task lists, alerts, fenced code, local images) and direct local HTML preview with automatic reload whenever the file changes on disk.</p>
+        </article>
+        <article class="card">
+          <span class="tag">⌘3 · Git Diff</span>
+          <h3>Unified &amp; Split Diff</h3>
+          <p>Virtualized 120fps Unified and Side-by-Side diffs with intraline character highlights, sticky gutters, hunk stepping, and Working Tree / Staged / Last Commit scopes.</p>
+        </article>
+        <article class="card">
+          <span class="tag">⇧⌘D · Theme</span>
+          <h3>Day &amp; Night Mode</h3>
+          <p>One keystroke switches the chrome, code canvas, line gutter, diff view, and live preview between calibrated Day and Night palettes for long reading sessions.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="engine">
+    <div class="wrap">
+      <div class="sec-kicker">Architecture</div>
+      <div class="sec-head">
+        <div>
+          <h2>Why it feels instant.</h2>
+          <p class="sec-sub">Every hot path avoids unnecessary copies, UTF-16 conversions, and eager layout work.</p>
+        </div>
+      </div>
+
+      <div class="spec-list">
+        <div class="spec-row">
+          <strong>Zero-copy mmap</strong>
+          <span>Files map via <code>Data(contentsOf:options: .mappedIfSafe)</code> and index newlines with an 8-byte SWAR scan directly over raw UTF-8 bytes.</span>
+        </div>
+        <div class="spec-row">
+          <strong>Chunked UTF-8 lexer</strong>
+          <span>State-checkpointed syntax scanning every 128 lines with zero-allocation FNV-1a keyword hashing — only visible lines are tokenized and shaped.</span>
+        </div>
+        <div class="spec-row">
+          <strong>CoreText canvas</strong>
+          <span>Replaces <code>NSTextView</code> with a virtualized <code>NSTableView</code> + lazy per-line <code>CTLine</code> cache and <code>CTFontDrawGlyphs</code> for line numbers.</span>
+        </div>
+        <div class="spec-row">
+          <strong>FastTextSearch</strong>
+          <span>Case-insensitive byte search over raw UTF-8 with binary-searched line offsets — scans 50,000 lines in ~2 ms.</span>
+        </div>
+        <div class="spec-row">
+          <strong>POSIX file tree</strong>
+          <span>Lazy directory expansion using POSIX <code>readdir</code> + batched git status, so giant workspaces open immediately.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="shortcuts">
+    <div class="wrap">
+      <div class="sec-kicker">Keyboard</div>
+      <div class="sec-head">
+        <div>
+          <h2>Keyboard-first navigation.</h2>
+        </div>
+      </div>
+
+      <div class="kbd-grid">
+        <div class="kbd-item"><span>Open file or folder</span><kbd>⌘ O</kbd></div>
+        <div class="kbd-item"><span>Quick Open (:line to jump)</span><kbd>⌘ P</kbd></div>
+        <div class="kbd-item"><span>Source / Preview / Git Diff</span><kbd>⌘ 1 / 2 / 3</kbd></div>
+        <div class="kbd-item"><span>Toggle Day / Night mode</span><kbd>⇧ ⌘ D</kbd></div>
+        <div class="kbd-item"><span>Go to line</span><kbd>⌘ L</kbd></div>
+        <div class="kbd-item"><span>Find in file</span><kbd>⌘ F</kbd></div>
+        <div class="kbd-item"><span>Toggle sidebar</span><kbd>⌘ B</kbd></div>
+        <div class="kbd-item"><span>Back / Forward history</span><kbd>⌘ [ / ⌘ ]</kbd></div>
+        <div class="kbd-item"><span>Previous / Next diff hunk</span><kbd>⌘ ↑ / ⌘ ↓</kbd></div>
+        <div class="kbd-item"><span>Previous / Next changed file</span><kbd>⌥ ⌘ ↑ / ↓</kbd></div>
+        <div class="kbd-item"><span>Toggle word wrap</span><kbd>⌥ Z</kbd></div>
+        <div class="kbd-item"><span>Zoom font size</span><kbd>⌘ + / - / 0</kbd></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="install">
+    <div class="wrap">
+      <div class="sec-kicker">Install</div>
+      <div class="sec-head">
+        <div>
+          <h2>Build in seconds.</h2>
+          <p class="sec-sub">Requires macOS 14+ and Xcode Command Line Tools (Swift 6). Installs <code>/Applications/Slate.app</code> and the <code>slate</code> CLI.</p>
+        </div>
+      </div>
+
+      <div class="codebox">
+        <div class="codebox-head">
+          <span>zsh</span>
+          <button class="copy-btn" id="copy-install" type="button">Copy</button>
+        </div>
+        <pre id="install-cmd"><span class="prompt">$ </span>git clone https://github.com/AltSlate-Labs/slate.git
+<span class="prompt">$ </span>cd slate
+<span class="prompt">$ </span>./scripts/install.sh
+<span class="prompt">$ </span>slate .</pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>Slate — crafted by <strong>AltSlate Labs</strong></div>
+    <div class="links">
+      <a href="https://github.com/AltSlate-Labs/slate" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/AltSlate-Labs/slate/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      <a href="https://github.com/AltSlate-Labs" target="_blank" rel="noopener">AltSlate-Labs</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    const root = document.documentElement;
+    const btn = document.getElementById('theme-toggle');
+    const lbl = document.getElementById('theme-label');
+
+    function currentTheme() {
+      const explicit = root.getAttribute('data-theme');
+      if (explicit) return explicit;
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+
+    function renderThemeLabel() {
+      lbl.textContent = currentTheme() === 'dark' ? 'Night' : 'Day';
+    }
+
+    const saved = localStorage.getItem('slate-site-theme');
+    if (saved === 'light' || saved === 'dark') {
+      root.setAttribute('data-theme', saved);
+    }
+    renderThemeLabel();
+
+    btn.addEventListener('click', () => {
+      const next = currentTheme() === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('slate-site-theme', next);
+      renderThemeLabel();
+    });
+
+    // Interactive preview tabs
+    const tabs = document.querySelectorAll('.win-tab');
+    const panes = {
+      source: document.getElementById('pane-source'),
+      preview: document.getElementById('pane-preview'),
+      diff: document.getElementById('pane-diff')
+    };
+    const paths = {
+      source: 'Sources/SlateCore/SyntaxHighlighter.swift',
+      preview: 'README.md — Preview',
+      diff: 'Sources/SlateCore/SyntaxHighlighter.swift — Working Tree Diff'
+    };
+    const pathEl = document.getElementById('win-path');
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const mode = tab.dataset.mode;
+        tabs.forEach((t) => t.setAttribute('aria-selected', String(t === tab)));
+        Object.entries(panes).forEach(([k, el]) => {
+          el.hidden = k !== mode;
+        });
+        pathEl.textContent = paths[mode];
+      });
+    });
+
+    // Copy install command
+    const copyBtn = document.getElementById('copy-install');
+    copyBtn.addEventListener('click', () => {
+      const raw = [
+        'git clone https://github.com/AltSlate-Labs/slate.git',
+        'cd slate',
+        './scripts/install.sh',
+        'slate .'
+      ].join('\n');
+      navigator.clipboard.writeText(raw).then(() => {
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+      });
+    });
+  })();
+</script>
+</body>
+</html>
