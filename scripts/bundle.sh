@@ -1,18 +1,36 @@
 #!/bin/zsh
+# Builds Slate and wraps it in a signed .app bundle at build/Slate.app
+#   UNIVERSAL=1      build arm64 + x86_64 slices and merge with lipo (release builds)
+#   SIGN_IDENTITY=…  override the signing identity (default: ad-hoc "-")
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP_NAME="Slate"
 BUNDLE_ID="com.altslate.slate"
-VERSION="$(tr -d '[:space:]' < VERSION)"
+VERSION="${VERSION:-$(tr -d '[:space:]' < VERSION)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 APP="build/${APP_NAME}.app"
 
-swift build -c release --product Slate
-
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Slate "$APP/Contents/MacOS/${APP_NAME}"
+BIN="$APP/Contents/MacOS/${APP_NAME}"
+
+if [[ "${UNIVERSAL:-0}" == "1" ]]; then
+  SLICE_DIR="$(mktemp -d)"
+  trap 'rm -rf "$SLICE_DIR"' EXIT
+  SLICES=()
+  for triple in arm64-apple-macosx x86_64-apple-macosx; do
+    swift build -c release --product Slate --triple "$triple"
+    BIN_DIR="$(swift build -c release --product Slate --triple "$triple" --show-bin-path)"
+    cp "${BIN_DIR}/Slate" "${SLICE_DIR}/Slate-${triple}"
+    SLICES+=("${SLICE_DIR}/Slate-${triple}")
+  done
+  lipo -create -output "$BIN" "${SLICES[@]}"
+else
+  swift build -c release --product Slate
+  BIN_DIR="$(swift build -c release --product Slate --show-bin-path)"
+  cp "${BIN_DIR}/Slate" "$BIN"
+fi
 
 [[ -f Resources/AppIcon.icns ]] || ./scripts/make-icns.sh
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -62,7 +80,8 @@ PLIST
 
 echo "APPL????" > "$APP/Contents/PkgInfo"
 
-codesign --force --options runtime --entitlements Resources/Slate.entitlements \
-  --identifier "$BUNDLE_ID" --sign "$SIGN_IDENTITY" "$APP"
+SIGN_FLAGS=(--force --options runtime --entitlements Resources/Slate.entitlements --identifier "$BUNDLE_ID")
+[[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]] && SIGN_FLAGS+=(--timestamp)
+codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP"
 codesign --verify --strict --verbose=1 "$APP"
-echo "Built $APP v${VERSION}"
+echo "Built $APP v${VERSION} ($(lipo -archs "$BIN"))"

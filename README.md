@@ -5,6 +5,7 @@
 
   <p>
     <a href="https://altslate-labs.github.io/slate/"><img src="https://img.shields.io/badge/site-altslate--labs.github.io%2Fslate-0A0A0A?style=flat-square&labelColor=FFFFFF" alt="GitHub Pages" /></a>
+    <a href="https://github.com/AltSlate-Labs/slate/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/beta-v0.1.0--beta.1-0A0A0A?style=flat-square&labelColor=F5F5F5" alt="Beta Release" /></a>
     <a href="https://github.com/AltSlate-Labs"><img src="https://img.shields.io/badge/by-AltSlate%20Labs-0A0A0A?style=flat-square&labelColor=F5F5F5" alt="AltSlate Labs" /></a>
     <img src="https://img.shields.io/badge/platform-macOS%2014%2B-0A0A0A?style=flat-square&labelColor=F5F5F5&logo=apple&logoColor=0A0A0A" alt="macOS 14+" />
     <img src="https://img.shields.io/badge/Swift%206-0%20deps-0A0A0A?style=flat-square&labelColor=F5F5F5" alt="Swift 6 Zero Dependencies" />
@@ -49,7 +50,21 @@ Key engine choices: zero-copy `Data(contentsOf:options: .mappedIfSafe)`, 8-byte 
 | `⇧⌘C` | Copy relative file path |
 | `⌘+` / `⌘-` / `⌘0` | Zoom font size |
 
-## Build & Install
+## Install (Beta DMG)
+
+Universal binary (Apple Silicon + Intel, macOS 14+):
+
+```zsh
+curl -fsSL https://raw.githubusercontent.com/AltSlate-Labs/slate/main/scripts/get-slate.sh | sh
+```
+
+Or download [`Slate-0.1.0-beta.1.dmg`](https://github.com/AltSlate-Labs/slate/releases/download/v0.1.0-beta.1/Slate-0.1.0-beta.1.dmg) directly from [Releases](https://github.com/AltSlate-Labs/slate/releases/tag/v0.1.0-beta.1), drag **Slate.app** into **Applications**, and clear the ad-hoc beta quarantine attribute on first launch:
+
+```zsh
+xattr -cr /Applications/Slate.app
+```
+
+## Build from Source
 
 Requires macOS 14+ and Xcode Command Line Tools (`swift` 6.0+).
 
@@ -59,6 +74,9 @@ swift test -c release
 
 # Build release app bundle (build/Slate.app)
 ./scripts/bundle.sh
+
+# Build universal signed DMG (dist/Slate-<version>.dmg)
+UNIVERSAL=1 ./scripts/bundle.sh && ./scripts/make-dmg.sh
 
 # Install /Applications/Slate.app and ~/.local/bin/slate CLI
 ./scripts/install.sh

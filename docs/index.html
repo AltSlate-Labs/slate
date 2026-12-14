@@ -680,15 +680,17 @@
       </p>
 
       <div class="chips">
-        <span class="chip"><strong>macOS</strong> 14+</span>
+        <span class="chip"><strong>Beta</strong> v0.1.0-beta.1</span>
+        <span class="chip"><strong>macOS</strong> 14+ Universal</span>
         <span class="chip"><strong>Swift 6</strong> AppKit + CoreText</span>
         <span class="chip"><strong>Deps</strong> 0</span>
         <span class="chip"><strong>License</strong> MIT</span>
       </div>
 
       <div class="actions">
-        <a class="btn primary" href="#install">Build &amp; Install</a>
-        <a class="btn" href="https://github.com/AltSlate-Labs/slate" target="_blank" rel="noopener">View Source on GitHub</a>
+        <a class="btn primary" href="https://github.com/AltSlate-Labs/slate/releases/download/v0.1.0-beta.1/Slate-0.1.0-beta.1.dmg">Download Beta DMG</a>
+        <a class="btn" href="#install">Quick Install</a>
+        <a class="btn" href="https://github.com/AltSlate-Labs/slate" target="_blank" rel="noopener">GitHub</a>
       </div>
 
       <div class="window" aria-label="Slate interactive preview">
@@ -878,17 +880,25 @@
       <div class="sec-kicker">Install</div>
       <div class="sec-head">
         <div>
-          <h2>Build in seconds.</h2>
-          <p class="sec-sub">Requires macOS 14+ and Xcode Command Line Tools (Swift 6). Installs <code>/Applications/Slate.app</code> and the <code>slate</code> CLI.</p>
+          <h2>Download beta or build from source.</h2>
+          <p class="sec-sub">Universal macOS 14+ binary (Apple Silicon &amp; Intel). The one-liner verifies SHA-256, installs <code>/Applications/Slate.app</code> and the <code>slate</code> CLI, and launches Slate.</p>
         </div>
+      </div>
+
+      <div class="codebox" style="margin-bottom: 16px;">
+        <div class="codebox-head">
+          <span>zsh · install latest beta DMG</span>
+          <button class="copy-btn" id="copy-install" type="button">Copy</button>
+        </div>
+        <pre id="install-cmd"><span class="prompt">$ </span>curl -fsSL https://raw.githubusercontent.com/AltSlate-Labs/slate/main/scripts/get-slate.sh | sh</pre>
       </div>
 
       <div class="codebox">
         <div class="codebox-head">
-          <span>zsh</span>
-          <button class="copy-btn" id="copy-install" type="button">Copy</button>
+          <span>zsh · or build locally from source</span>
+          <a class="copy-btn" href="https://github.com/AltSlate-Labs/slate/releases/download/v0.1.0-beta.1/Slate-0.1.0-beta.1.dmg">Download .dmg</a>
         </div>
-        <pre id="install-cmd"><span class="prompt">$ </span>git clone https://github.com/AltSlate-Labs/slate.git
+        <pre><span class="prompt">$ </span>git clone https://github.com/AltSlate-Labs/slate.git
 <span class="prompt">$ </span>cd slate
 <span class="prompt">$ </span>./scripts/install.sh
 <span class="prompt">$ </span>slate .</pre>
@@ -965,12 +975,7 @@
     // Copy install command
     const copyBtn = document.getElementById('copy-install');
     copyBtn.addEventListener('click', () => {
-      const raw = [
-        'git clone https://github.com/AltSlate-Labs/slate.git',
-        'cd slate',
-        './scripts/install.sh',
-        'slate .'
-      ].join('\n');
+      const raw = 'curl -fsSL https://raw.githubusercontent.com/AltSlate-Labs/slate/main/scripts/get-slate.sh | sh';
       navigator.clipboard.writeText(raw).then(() => {
         copyBtn.textContent = 'Copied';
         setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
